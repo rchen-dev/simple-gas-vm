@@ -45,32 +45,101 @@ const (
 	OpGt
 	OpGe
 	OpJumpTrue
+	OpPushFloat // arg: IEEE 754 bits as int32
+	OpFAdd
+	OpFSub
+	OpFMul
+	OpFDiv
+	OpFNeg
+	OpFEq
+	OpFNe
+	OpFLt
+	OpFLe
+	OpFGt
+	OpFGe
+	OpTanh
+	OpIntToFloat
+	OpFloatToInt
+	OpLoadIdx  // pops index; arg: first slot, n: array length
+	OpStoreIdx // pops value, then index
+	OpTable    // pops index; arg: constant table number
 	opcodeCount
 )
 
+// operator reports the operand type of a stack operator and whether it takes
+// one operand. Void means either type is accepted if both operands match.
 func operator(op Opcode) (Type, bool) {
 	switch op {
-	case OpNeg, OpBitNot:
+	case OpNeg, OpBitNot, OpIntToFloat:
 		return Int, true
 	case OpNot:
 		return Bool, true
+	case OpFNeg, OpTanh, OpFloatToInt:
+		return Float, true
 	case OpEq, OpNe:
-		return Void, false // operands may have either type, but must match
+		return Void, false
+	case OpFAdd, OpFSub, OpFMul, OpFDiv, OpFEq, OpFNe, OpFLt, OpFLe, OpFGt, OpFGe:
+		return Float, false
 	default:
 		return Int, false
 	}
 }
 
 func operatorResult(op Opcode) Type {
-	if op >= OpNot {
+	switch op {
+	case OpNot, OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpFEq, OpFNe, OpFLt, OpFLe, OpFGt, OpFGe:
 		return Bool
+	case OpFAdd, OpFSub, OpFMul, OpFDiv, OpFNeg, OpTanh, OpIntToFloat:
+		return Float
+	default:
+		return Int
 	}
-	return Int
+}
+
+func floatToInt(f float32) int32 {
+	switch {
+	case f != f:
+		return 0
+	case f >= 2147483648:
+		return math.MaxInt32
+	case f <= -2147483648:
+		return math.MinInt32
+	}
+	return int32(f)
 }
 
 func evaluate(op Opcode, a, b Value) (Value, error) {
 	x, y := a.n, b.n
+	fx, fy := a.float(), b.float()
 	switch op {
+	case OpFAdd:
+		return FloatValue(fx + fy), nil
+	case OpFSub:
+		return FloatValue(fx - fy), nil
+	case OpFMul:
+		return FloatValue(fx * fy), nil
+	case OpFDiv:
+		return FloatValue(fx / fy), nil
+	case OpFNeg:
+		return FloatValue(-fy), nil
+	case OpFEq:
+		return BoolValue(fx == fy), nil
+	case OpFNe:
+		return BoolValue(fx != fy), nil
+	case OpFLt:
+		return BoolValue(fx < fy), nil
+	case OpFLe:
+		return BoolValue(fx <= fy), nil
+	case OpFGt:
+		return BoolValue(fx > fy), nil
+	case OpFGe:
+		return BoolValue(fx >= fy), nil
+	case OpTanh:
+		return FloatValue(float32(math.Tanh(float64(fy)))), nil
+	case OpIntToFloat:
+		return FloatValue(float32(y)), nil
+	case OpFloatToInt:
+		return IntValue(floatToInt(fy)), nil
 	case OpAdd:
 		return IntValue(x + y), nil
 	case OpSub:
@@ -125,16 +194,26 @@ func evaluate(op Opcode, a, b Value) (Value, error) {
 }
 
 const (
-	bytecodeHeader = "SGVM\x01"
-	maxItems       = 4096
-	maxStack       = 256
-	maxCode        = 65536
-	maxBytecode    = 4 << 20
+	bytecodeHeader   = "SGVM\x02"
+	bytecodeHeaderV1 = "SGVM\x01" // no table section
+	maxItems         = 4096
+	maxLocals        = 1 << 16
+	maxTableLen      = 1 << 20
+	maxStack         = 256
+	maxCode          = 65536
+	maxBytecode      = 4 << 20
 )
 
 type instruction struct {
 	op  Opcode
 	arg int
+	n   int // array length for OpLoadIdx and OpStoreIdx
+}
+
+// table is a read-only constant array shared by all entries of a program.
+type table struct {
+	t    Type
+	data []int32 // ints, bools (0/1) or float bits
 }
 
 type hostRef struct {
@@ -154,6 +233,7 @@ type entryPoint struct {
 type Program struct {
 	entries map[string]*entryPoint
 	hosts   []hostRef
+	tables  []table
 }
 
 func (p *Program) MarshalBinary() ([]byte, error) {
@@ -162,6 +242,21 @@ func (p *Program) MarshalBinary() ([]byte, error) {
 	}
 	data := []byte(bytecodeHeader)
 	writeCount := func(n int) { data = binary.AppendUvarint(data, uint64(n)) }
+	writeCount(len(p.tables))
+	for _, tab := range p.tables {
+		data = append(data, byte(tab.t))
+		writeCount(len(tab.data))
+		for _, v := range tab.data {
+			switch tab.t {
+			case Float:
+				data = binary.LittleEndian.AppendUint32(data, uint32(v))
+			case Bool:
+				data = append(data, byte(v))
+			default:
+				data = binary.AppendVarint(data, int64(v))
+			}
+		}
+	}
 	writeName := func(name string) {
 		writeCount(len(name))
 		data = append(data, name...)
@@ -194,12 +289,15 @@ func (p *Program) MarshalBinary() ([]byte, error) {
 		for pc, ins := range entry.code {
 			data = append(data, byte(ins.op))
 			switch ins.op {
-			case OpPushInt:
+			case OpPushInt, OpPushFloat:
 				data = binary.AppendVarint(data, int64(ins.arg))
 			case OpJump, OpJumpFalse, OpJumpTrue, OpAndThen, OpOrElse:
 				data = binary.AppendVarint(data, int64(ins.arg-pc))
-			case OpLoad, OpStore, OpCall:
+			case OpLoad, OpStore, OpCall, OpTable:
 				writeCount(ins.arg)
+			case OpLoadIdx, OpStoreIdx:
+				writeCount(ins.arg)
+				writeCount(ins.n)
 			case OpPushBool, OpReturn:
 				data = append(data, byte(ins.arg))
 			}
@@ -251,8 +349,8 @@ func (d *decoder) name() string {
 	return string(b)
 }
 
-func (d *decoder) types() []Type {
-	n := d.count(maxItems)
+func (d *decoder) types(max int) []Type {
+	n := d.count(max)
 	if n > d.Len() {
 		d.bad = true
 		return nil
@@ -266,14 +364,44 @@ func (d *decoder) types() []Type {
 
 // Load decodes and verifies the bytecode produced by MarshalBinary.
 func Load(data []byte) (*Program, error) {
-	if len(data) > maxBytecode || !bytes.HasPrefix(data, []byte(bytecodeHeader)) {
+	if len(data) > maxBytecode {
+		return nil, ErrInvalidBytecode
+	}
+	v1 := bytes.HasPrefix(data, []byte(bytecodeHeaderV1))
+	if !v1 && !bytes.HasPrefix(data, []byte(bytecodeHeader)) {
 		return nil, ErrInvalidBytecode
 	}
 	d := decoder{Reader: bytes.NewReader(data[len(bytecodeHeader):])}
 	p := &Program{entries: make(map[string]*entryPoint)}
+	if !v1 {
+		for n := d.count(maxItems); n > 0 && !d.bad; n-- {
+			tab := table{t: Type(d.octet())}
+			count := d.count(maxTableLen)
+			if !isValueType(tab.t) || count > d.Len() {
+				return nil, ErrInvalidBytecode
+			}
+			tab.data = make([]int32, count)
+			for i := range tab.data {
+				switch tab.t {
+				case Float:
+					var raw [4]byte
+					_, err := d.Read(raw[:])
+					d.bad = d.bad || err != nil
+					tab.data[i] = int32(binary.LittleEndian.Uint32(raw[:]))
+				case Bool:
+					if tab.data[i] = int32(d.octet()); tab.data[i] > 1 {
+						d.bad = true
+					}
+				default:
+					tab.data[i] = int32(d.signed(math.MinInt32, math.MaxInt32))
+				}
+			}
+			p.tables = append(p.tables, tab)
+		}
+	}
 	seen := make(map[string]bool)
 	for n := d.count(maxItems); n > 0 && !d.bad; n-- {
-		ref := hostRef{d.name(), d.types(), Type(d.octet())}
+		ref := hostRef{d.name(), d.types(maxItems), Type(d.octet())}
 		if !validName(ref.name) || seen[ref.name] || !validSignature(ref.params, ref.result) {
 			return nil, ErrInvalidBytecode
 		}
@@ -282,7 +410,7 @@ func Load(data []byte) (*Program, error) {
 	}
 	for n := d.count(maxItems); n > 0 && !d.bad; n-- {
 		name := d.name()
-		e := &entryPoint{params: d.types(), locals: d.types(), result: Type(d.octet())}
+		e := &entryPoint{params: d.types(maxItems), locals: d.types(maxLocals), result: Type(d.octet())}
 		if (name != "" && !validName(name)) || p.entries[name] != nil {
 			return nil, ErrInvalidBytecode
 		}
@@ -294,18 +422,21 @@ func Load(data []byte) (*Program, error) {
 		for pc := range e.code {
 			ins := instruction{op: Opcode(d.octet())}
 			switch ins.op {
-			case OpPushInt:
+			case OpPushInt, OpPushFloat:
 				ins.arg = d.signed(math.MinInt32, math.MaxInt32)
 			case OpJump, OpJumpFalse, OpJumpTrue, OpAndThen, OpOrElse:
 				ins.arg = pc + d.signed(-maxCode, maxCode)
-			case OpLoad, OpStore, OpCall:
-				ins.arg = d.count(maxItems)
+			case OpLoad, OpStore, OpCall, OpTable:
+				ins.arg = d.count(maxLocals)
+			case OpLoadIdx, OpStoreIdx:
+				ins.arg = d.count(maxLocals)
+				ins.n = d.count(maxLocals)
 			case OpPushBool, OpReturn:
 				ins.arg = int(d.octet())
 			}
 			e.code[pc] = ins
 		}
-		if d.bad || !verify(e, p.hosts, name == "") {
+		if d.bad || !verify(e, p.hosts, p.tables, name == "") {
 			return nil, fmt.Errorf("%w in entry %q", ErrInvalidBytecode, name)
 		}
 		p.entries[name] = e
@@ -316,9 +447,9 @@ func Load(data []byte) (*Program, error) {
 	return p, nil
 }
 
-func verify(e *entryPoint, hosts []hostRef, topLevel bool) bool {
-	if len(e.code) == 0 || len(e.code) > maxCode || len(e.locals) > maxItems ||
-		!validSignature(e.params, e.result) || !validSignature(e.locals, Void) ||
+func verify(e *entryPoint, hosts []hostRef, tables []table, topLevel bool) bool {
+	if len(e.code) == 0 || len(e.code) > maxCode || len(e.locals) > maxLocals ||
+		!validSignature(e.params, e.result) || !valueTypes(e.locals) ||
 		len(e.locals) < len(e.params) || !sameTypes(e.params, e.locals[:len(e.params)]) ||
 		(topLevel && (len(e.params) != 0 || e.result != Void)) {
 		return false
@@ -337,8 +468,25 @@ func verify(e *entryPoint, hosts []hostRef, topLevel bool) bool {
 			if ins.arg < 0 || ins.arg >= len(hosts) {
 				return false
 			}
+		case OpTable:
+			if ins.arg < 0 || ins.arg >= len(tables) {
+				return false
+			}
+		case OpLoadIdx, OpStoreIdx:
+			if ins.arg < 0 || ins.n < 1 || ins.arg+ins.n > len(e.locals) {
+				return false
+			}
+			for _, t := range e.locals[ins.arg : ins.arg+ins.n] {
+				if t != e.locals[ins.arg] {
+					return false
+				}
+			}
 		case OpPushBool, OpReturn:
 			if ins.arg < 0 || ins.arg > 1 {
+				return false
+			}
+		case OpPushFloat:
+			if ins.arg < math.MinInt32 || ins.arg > math.MaxInt32 {
 				return false
 			}
 		default:
@@ -378,6 +526,22 @@ func verify(e *entryPoint, hosts []hostRef, topLevel bool) bool {
 			stack = append(stack, Int)
 		case OpPushBool:
 			stack = append(stack, Bool)
+		case OpPushFloat:
+			stack = append(stack, Float)
+		case OpLoadIdx:
+			if !pop(Int) {
+				return false
+			}
+			stack = append(stack, e.locals[ins.arg])
+		case OpStoreIdx:
+			if !pop(e.locals[ins.arg]) || !pop(Int) {
+				return false
+			}
+		case OpTable:
+			if !pop(Int) {
+				return false
+			}
+			stack = append(stack, tables[ins.arg].t)
 		case OpLoad:
 			stack = append(stack, e.locals[ins.arg])
 		case OpStore, OpPop:
@@ -428,6 +592,15 @@ func verify(e *entryPoint, hosts []hostRef, topLevel bool) bool {
 			stack = append(stack, operatorResult(ins.op))
 		}
 		if !add(pc+1, stack) {
+			return false
+		}
+	}
+	return true
+}
+
+func valueTypes(types []Type) bool {
+	for _, t := range types {
+		if !isValueType(t) {
 			return false
 		}
 	}

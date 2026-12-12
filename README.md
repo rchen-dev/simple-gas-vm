@@ -29,11 +29,19 @@ for gas_left() > 16 {
 
 ## Script language
 
-- Values are signed 32-bit `int` (also spelled `int32`) and `bool`. Integer arithmetic wraps, right shifts are arithmetic, and division or remainder by zero and negative shifts fail the run.
+- Values are signed 32-bit `int` (also spelled `int32`), `bool`, and 32-bit `float` (also `float32`). See [Floats, arrays and tables](#floats-arrays-and-tables). Integer arithmetic wraps, right shifts are arithmetic, and division or remainder by zero and negative shifts fail the run.
 - Scripts support scoped locals with `:=`, assignment, compound assignment, `++` and `--`, and Go operator precedence. Logical `&&` and `||` short-circuit. Locals live for one run.
 - Control flow includes `if`/`else`, condition-only and three-clause `for` loops, `switch` with multiple expressions per case and optional `default`, unlabeled `break` and `continue`, and `return`. A switch evaluates its tag once and tests cases in order, exiting after the first match.
 - The top-level script may return a value or finish without one. Put named entries after top-level statements. For example, `entry decide(square int) bool { return threats(square) == 0 }` defines a host-callable entry with one argument and one result. Entries may also omit a return type. Script calls are limited to Go-registered helpers and `gas_left()`.
 - Declare script constants in Go through `Config.Constants`. They are available as bare identifiers, such as `left` in the example.
+
+## Floats, arrays and tables
+
+- `float` is IEEE 754 binary32. `+ - * /`, comparisons and unary minus work on floats. Mixing int and float needs an explicit `float(x)` or `int(x)`. `int(f)` truncates toward zero, maps NaN to 0 and saturates at the int32 limits. Float division by zero yields Inf or NaN and is not an error. NaNs are canonicalized. `tanh(f)` is a built-in. Host constants, host function parameters and results, entry arguments, and `Value` (`FloatValue`, `Float32`) all support floats.
+- Fixed-size local arrays: `h := [64]float{}` or `var h [64]float`, then `h[i]`, `h[i] = v`, `h[i] += v`, `len(h)`. An index outside the array fails the run with `ErrIndexOutOfRange`. Each element uses one local slot (65,536 slots per entry).
+- Constant tables: a top-level statement with elements, `w := [...]float{0.5, -1, 2}` or `var w = [3]int{1, 2, 3}`, defines a read-only array shared by every entry in the program. Elements are literals, and `[N]` may exceed the element count to zero-pad. Tables are stored in the bytecode (up to 1,048,576 elements each), so loops over trained weights stay small. `w[i]` costs one table opcode, with the same bounds check.
+- Bytecode version 2 adds a table section. Version 1 bytecode still loads.
+- Float `tanh` uses Go's `math.Tanh` and the other float operations are plain float32 arithmetic, so results are reproducible on the same architecture. A compiler that fuses multiply-add on another architecture could differ in the last bit.
 
 ## Metering and limits
 

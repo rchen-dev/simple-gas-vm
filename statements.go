@@ -35,6 +35,8 @@ func (c *compiler) statement(node ast.Stmt) {
 		}
 		c.emit(op, 0)
 		c.emit(OpStore, b.slot)
+	case *ast.DeclStmt:
+		c.declStmt(n)
 	case *ast.ExprStmt:
 		if _, ok := n.X.(*ast.CallExpr); !ok {
 			c.fail(n.Pos(), "expected a host call as a statement")
@@ -57,9 +59,40 @@ func (c *compiler) statement(node ast.Stmt) {
 	}
 }
 
+func (c *compiler) declStmt(n *ast.DeclStmt) {
+	gen, ok := n.Decl.(*ast.GenDecl)
+	if !ok || gen.Tok != token.VAR {
+		c.fail(n.Pos(), "only var array declarations are supported")
+	}
+	for _, spec := range gen.Specs {
+		vs := spec.(*ast.ValueSpec)
+		if len(vs.Names) != 1 || len(vs.Values) > 1 {
+			c.fail(vs.Pos(), "declare one array per var")
+		}
+		switch {
+		case len(vs.Values) == 0:
+			at, ok := vs.Type.(*ast.ArrayType)
+			if !ok {
+				c.fail(vs.Pos(), "only array variables can be declared with var")
+			}
+			c.arrayDecl(vs.Names[0], at, nil)
+		default:
+			lit, ok := vs.Values[0].(*ast.CompositeLit)
+			var at *ast.ArrayType
+			if ok {
+				at, ok = lit.Type.(*ast.ArrayType)
+			}
+			if !ok || vs.Type != nil {
+				c.fail(vs.Pos(), "expected var name = [N]T{...}")
+			}
+			c.arrayDecl(vs.Names[0], at, lit.Elts)
+		}
+	}
+}
+
 func (c *compiler) assignedLocal(node ast.Expr) binding {
 	if id, ok := node.(*ast.Ident); ok {
-		if b, found := c.lookup(id.Name); found {
+		if b, found := c.lookup(id.Name); found && !b.array {
 			return b
 		}
 	}
@@ -79,10 +112,22 @@ func (c *compiler) assign(n *ast.AssignStmt) {
 		c.fail(n.Pos(), "assignment requires one local and one value")
 	}
 	lhs, rhs := n.Lhs[0], n.Rhs[0]
+	if ix, ok := lhs.(*ast.IndexExpr); ok {
+		c.assignIndex(n, ix)
+		return
+	}
 	if n.Tok == token.DEFINE {
 		id, ok := lhs.(*ast.Ident)
 		if !ok {
 			c.fail(lhs.Pos(), "expected a local name")
+		}
+		if lit, ok := rhs.(*ast.CompositeLit); ok {
+			at, isArray := lit.Type.(*ast.ArrayType)
+			if !isArray {
+				c.fail(rhs.Pos(), "expected an array literal")
+			}
+			c.arrayDecl(id, at, lit.Elts)
+			return
 		}
 		t := c.expr(rhs, 0).t
 		if t == Void {
@@ -96,12 +141,58 @@ func (c *compiler) assign(n *ast.AssignStmt) {
 	if n.Tok == token.ASSIGN {
 		c.need(rhs.Pos(), c.expr(rhs, 0).t, b.t)
 	} else {
-		c.need(lhs.Pos(), b.t, Int)
 		c.emit(OpLoad, b.slot)
-		c.need(rhs.Pos(), c.expr(rhs, 0).t, Int)
-		c.emit(compoundOps[n.Tok], 0)
+		c.need(rhs.Pos(), c.expr(rhs, 0).t, b.t)
+		c.emit(c.compoundOp(lhs.Pos(), n.Tok, b.t), 0)
 	}
 	c.emit(OpStore, b.slot)
+}
+
+var floatCompoundOps = map[token.Token]Opcode{
+	token.ADD_ASSIGN: OpFAdd, token.SUB_ASSIGN: OpFSub, token.MUL_ASSIGN: OpFMul, token.QUO_ASSIGN: OpFDiv,
+}
+
+func (c *compiler) compoundOp(pos token.Pos, tok token.Token, t Type) Opcode {
+	ops := compoundOps
+	switch t {
+	case Float:
+		ops = floatCompoundOps
+	case Int:
+	default:
+		c.fail(pos, "compound assignment requires int or float")
+	}
+	op, ok := ops[tok]
+	if !ok {
+		c.fail(pos, "operator %s is not defined on %s", tok, t)
+	}
+	return op
+}
+
+// assignIndex compiles name[i] = v and name[i] op= v for local arrays.
+func (c *compiler) assignIndex(n *ast.AssignStmt, ix *ast.IndexExpr) {
+	id, ok := ix.X.(*ast.Ident)
+	if !ok || n.Tok == token.DEFINE {
+		c.fail(n.Pos(), "assignment requires a declared local array element")
+	}
+	b, found := c.lookup(id.Name)
+	if !found || !b.array {
+		c.fail(id.Pos(), "%q is not a local array (tables are read-only)", id.Name)
+	}
+	c.need(ix.Index.Pos(), c.expr(ix.Index, 0).t, Int)
+	if n.Tok == token.ASSIGN {
+		c.need(n.Rhs[0].Pos(), c.expr(n.Rhs[0], 0).t, b.t)
+		c.emitArray(OpStoreIdx, b.slot, b.n)
+		return
+	}
+	op := c.compoundOp(n.Pos(), n.Tok, b.t)
+	tmp := c.tempSlot(n.Pos())
+	c.emit(OpStore, tmp)
+	c.emit(OpLoad, tmp)
+	c.emit(OpLoad, tmp)
+	c.emitArray(OpLoadIdx, b.slot, b.n)
+	c.need(n.Rhs[0].Pos(), c.expr(n.Rhs[0], 0).t, b.t)
+	c.emit(op, 0)
+	c.emitArray(OpStoreIdx, b.slot, b.n)
 }
 
 func (c *compiler) ret(n *ast.ReturnStmt) {
@@ -233,8 +324,8 @@ func (c *compiler) switchStmt(n *ast.SwitchStmt) {
 	if n.Tag != nil {
 		start := c.pc()
 		tag = c.expr(n.Tag, 0)
-		if tag.t == Void {
-			c.fail(n.Tag.Pos(), "switch requires a value")
+		if tag.t == Void || tag.t == Float {
+			c.fail(n.Tag.Pos(), "switch requires an int or bool value")
 		}
 		if tag.constant.t != Void {
 			c.entry.code = c.entry.code[:start]

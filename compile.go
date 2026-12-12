@@ -47,7 +47,7 @@ func (vm *VM) Compile(source string) (program *Program, err error) {
 	}
 	c := compiler{
 		vm: vm, files: files, program: &Program{entries: make(map[string]*entryPoint)},
-		hostIDs: make(map[string]int),
+		hostIDs: make(map[string]int), tables: make(map[string]int),
 	}
 	for i, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
@@ -128,8 +128,10 @@ func wrapSource(source string) (string, error) {
 }
 
 type binding struct {
-	slot int
-	t    Type
+	slot  int
+	t     Type // element type for arrays
+	array bool
+	n     int // array length
 }
 
 type control struct {
@@ -143,6 +145,8 @@ type compiler struct {
 	files          *token.FileSet
 	program        *Program
 	hostIDs        map[string]int
+	tables         map[string]int // table name -> index in program.tables
+	tmp            int            // hidden Int local for compound array assignment, or -1
 	entry          *entryPoint
 	topLevel       bool
 	scopes         []map[string]binding
@@ -161,15 +165,18 @@ func (c *compiler) scriptType(expr ast.Expr) Type {
 			return Int
 		case "bool":
 			return Bool
+		case "float", "float32":
+			return Float
 		}
 	}
-	c.fail(expr.Pos(), "expected int, int32, or bool")
+	c.fail(expr.Pos(), "expected int, int32, float, float32, or bool")
 	return Void
 }
 
 func (c *compiler) compileEntry(name string, fn *ast.FuncDecl) {
 	c.topLevel = name == ""
 	c.entry = &entryPoint{}
+	c.tmp = -1
 	c.scopes = []map[string]binding{{}}
 	for _, field := range fn.Type.Params.List {
 		t := c.scriptType(field.Type)
@@ -193,7 +200,7 @@ func (c *compiler) compileEntry(name string, fn *ast.FuncDecl) {
 		c.fail(fn.Body.End(), "entry %q can finish without returning a value", name)
 	}
 	c.entry.code = optimize(c.entry.code)
-	if !verify(c.entry, c.program.hosts, c.topLevel) {
+	if !verify(c.entry, c.program.hosts, c.program.tables, c.topLevel) {
 		c.fail(fn.Pos(), "entry exceeds bytecode or operand stack limits")
 	}
 	c.program.entries[name] = c.entry
@@ -204,8 +211,14 @@ func (c *compiler) emit(op Opcode, arg int) int {
 	if len(code) >= maxCode {
 		c.fail(token.NoPos, "entry exceeds %d instructions", maxCode)
 	}
-	c.entry.code = append(code, instruction{op, arg})
+	c.entry.code = append(code, instruction{op: op, arg: arg})
 	return len(code)
+}
+
+// emitArray emits an indexed local access to the array at slots [base, base+n).
+func (c *compiler) emitArray(op Opcode, base, n int) {
+	at := c.emit(op, base)
+	c.entry.code[at].n = n
 }
 
 func (c *compiler) pc() int { return len(c.entry.code) }
@@ -231,20 +244,38 @@ func (c *compiler) lookup(name string) (binding, bool) {
 }
 
 func (c *compiler) local(pos token.Pos, t Type) binding {
-	n := len(c.entry.locals)
-	if n >= maxItems {
+	return c.localArray(pos, t, 1, false)
+}
+
+// localArray reserves n consecutive slots of type t.
+func (c *compiler) localArray(pos token.Pos, t Type, n int, array bool) binding {
+	first := len(c.entry.locals)
+	if first+n > maxLocals {
 		c.fail(pos, "too many local slots")
 	}
-	c.entry.locals = append(c.entry.locals, t)
-	return binding{n, t}
+	for i := 0; i < n; i++ {
+		c.entry.locals = append(c.entry.locals, t)
+	}
+	return binding{slot: first, t: t, array: array, n: n}
+}
+
+func (c *compiler) tempSlot(pos token.Pos) int {
+	if c.tmp < 0 {
+		c.tmp = c.local(pos, Int).slot
+	}
+	return c.tmp
 }
 
 func (c *compiler) declare(id *ast.Ident, t Type) binding {
+	return c.declareArray(id, t, 1, false)
+}
+
+func (c *compiler) declareArray(id *ast.Ident, t Type, n int, array bool) binding {
 	scope := c.scopes[len(c.scopes)-1]
 	if _, ok := scope[id.Name]; ok || !validName(id.Name) {
 		c.fail(id.Pos(), "invalid or duplicate local %q", id.Name)
 	}
-	b := c.local(id.Pos(), t)
+	b := c.localArray(id.Pos(), t, n, array)
 	scope[id.Name] = b
 	return b
 }
@@ -276,6 +307,11 @@ func (c *compiler) compactHosts() {
 	c.program.hosts = retained
 }
 
+var floatOps = map[token.Token]Opcode{
+	token.ADD: OpFAdd, token.SUB: OpFSub, token.MUL: OpFMul, token.QUO: OpFDiv,
+	token.EQL: OpFEq, token.NEQ: OpFNe, token.LSS: OpFLt, token.LEQ: OpFLe, token.GTR: OpFGt, token.GEQ: OpFGe,
+}
+
 var binaryOps = map[token.Token]Opcode{
 	token.ADD: OpAdd, token.SUB: OpSub, token.MUL: OpMul, token.QUO: OpDiv, token.REM: OpMod,
 	token.AND: OpBitAnd, token.OR: OpBitOr, token.XOR: OpBitXor, token.AND_NOT: OpBitClear,
@@ -290,14 +326,36 @@ type expression struct {
 
 func (c *compiler) literal(v Value) expression {
 	op := OpPushInt
-	if v.t == Bool {
+	switch v.t {
+	case Bool:
 		op = OpPushBool
+	case Float:
+		op = OpPushFloat
 	}
 	c.emit(op, int(v.n))
 	return expression{v.t, v}
 }
 
 func (c *compiler) integer(lit *ast.BasicLit, negative bool) expression {
+	return c.literal(c.intValue(lit, negative))
+}
+
+func (c *compiler) floating(lit *ast.BasicLit, negative bool) expression {
+	return c.literal(c.floatValue(lit, negative))
+}
+
+func (c *compiler) floatValue(lit *ast.BasicLit, negative bool) Value {
+	f, err := strconv.ParseFloat(strings.ReplaceAll(lit.Value, "_", ""), 32)
+	if err != nil || math.IsInf(f, 0) {
+		c.fail(lit.Pos(), "float literal is outside the float32 range")
+	}
+	if negative {
+		f = -f
+	}
+	return FloatValue(float32(f))
+}
+
+func (c *compiler) intValue(lit *ast.BasicLit, negative bool) Value {
 	n, err := strconv.ParseUint(lit.Value, 0, 32)
 	limit := uint64(math.MaxInt32)
 	if negative {
@@ -307,9 +365,9 @@ func (c *compiler) integer(lit *ast.BasicLit, negative bool) expression {
 		c.fail(lit.Pos(), "integer literal is outside the signed 32-bit range")
 	}
 	if negative {
-		return c.literal(IntValue(int32(-int64(n))))
+		return IntValue(int32(-int64(n)))
 	}
-	return c.literal(IntValue(int32(n)))
+	return IntValue(int32(n))
 }
 
 func (c *compiler) need(pos token.Pos, got, want Type) {
@@ -328,11 +386,19 @@ func (c *compiler) expr(node ast.Expr, depth int) expression {
 	case *ast.ParenExpr:
 		return c.expr(n.X, next)
 	case *ast.BasicLit:
-		if n.Kind == token.INT {
+		switch n.Kind {
+		case token.INT:
 			return c.integer(n, false)
+		case token.FLOAT:
+			return c.floating(n, false)
 		}
+	case *ast.IndexExpr:
+		return c.index(n, next)
 	case *ast.Ident:
 		if b, ok := c.lookup(n.Name); ok {
+			if b.array {
+				c.fail(n.Pos(), "array %q must be indexed", n.Name)
+			}
 			c.emit(OpLoad, b.slot)
 			return expression{t: b.t}
 		}
@@ -342,6 +408,9 @@ func (c *compiler) expr(node ast.Expr, depth int) expression {
 		}
 		if v, ok := c.vm.constants[n.Name]; ok {
 			return c.literal(v)
+		}
+		if _, ok := c.tables[n.Name]; ok {
+			c.fail(n.Pos(), "table %q must be indexed", n.Name)
 		}
 		c.fail(n.Pos(), "unknown variable or constant %q", n.Name)
 	case *ast.CallExpr:
@@ -360,8 +429,14 @@ func (c *compiler) expr(node ast.Expr, depth int) expression {
 		op := OpNeg
 		switch n.Op {
 		case token.ADD:
-			c.need(n.Pos(), a.t, Int)
+			if a.t != Float {
+				c.need(n.Pos(), a.t, Int)
+			}
 			return a
+		case token.SUB:
+			if a.t == Float {
+				op = OpFNeg
+			}
 		case token.XOR:
 			op = OpBitNot
 		case token.NOT:
@@ -382,8 +457,11 @@ func (c *compiler) expr(node ast.Expr, depth int) expression {
 			return c.logical(n, left, start, next)
 		}
 		op, ok := binaryOps[n.Op]
+		if left.t == Float {
+			op, ok = floatOps[n.Op]
+		}
 		if !ok {
-			c.fail(n.Pos(), "unsupported binary operator %s", n.Op)
+			c.fail(n.Pos(), "unsupported binary operator %s for %s", n.Op, left.t)
 		}
 		right := c.expr(n.Y, next)
 		want, _ := operator(op)
@@ -444,6 +522,9 @@ func (c *compiler) call(n *ast.CallExpr, depth int) expression {
 	}
 	if _, shadowed := c.lookup(id.Name); shadowed {
 		c.fail(id.Pos(), "%q is a local variable", id.Name)
+	}
+	if ex, ok := c.builtin(n, id.Name, depth); ok {
+		return ex
 	}
 	if id.Name == "gas_left" {
 		if len(n.Args) != 0 {

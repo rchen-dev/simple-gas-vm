@@ -15,6 +15,7 @@ const (
 	Void Type = iota
 	Int
 	Bool
+	Float
 )
 
 func (t Type) String() string {
@@ -25,16 +26,32 @@ func (t Type) String() string {
 		return "int"
 	case Bool:
 		return "bool"
+	case Float:
+		return "float"
 	default:
 		return "invalid"
 	}
 }
 
-// Value holds a signed 32-bit integer, a boolean, or a void result.
+// Value holds a signed 32-bit integer, a boolean, a 32-bit float, or a void
+// result. Floats are stored as their IEEE 754 bits.
 type Value struct {
 	t Type
 	n int32
 }
+
+// FloatValue wraps f. NaNs are canonicalized so results do not depend on the
+// payload an architecture happens to produce.
+func FloatValue(f float32) Value {
+	if f != f {
+		return Value{Float, int32(0x7fc00000)}
+	}
+	return Value{Float, int32(math.Float32bits(f))}
+}
+
+// Float32 returns the value as a float32 when it has type Float.
+func (v Value) Float32() (float32, bool) { return v.float(), v.t == Float }
+func (v Value) float() float32           { return math.Float32frombits(uint32(v.n)) }
 
 func IntValue(n int32) Value { return Value{Int, n} }
 func BoolValue(b bool) Value {
@@ -121,17 +138,17 @@ func validName(name string) bool {
 		return false
 	}
 	switch name {
-	case "_", "entry", "int", "int32", "bool", "true", "false", "gas_left":
+	case "_", "entry", "int", "int32", "bool", "float", "float32", "true", "false", "gas_left", "tanh", "len":
 		return false
 	default:
 		return token.IsIdentifier(name)
 	}
 }
 
-func isValueType(t Type) bool { return t == Int || t == Bool }
+func isValueType(t Type) bool { return t == Int || t == Bool || t == Float }
 
 func validSignature(params []Type, result Type) bool {
-	if len(params) > maxItems || result > Bool {
+	if len(params) > maxItems || result > Float {
 		return false
 	}
 	for _, t := range params {
@@ -156,6 +173,7 @@ var (
 	ErrRunDepth        = errors.New("maximum run depth exceeded")
 	ErrNoGasProgress   = errors.New("too many instructions without spending gas")
 	ErrInvalidBytecode = errors.New("invalid bytecode")
+	ErrIndexOutOfRange = errors.New("index out of range")
 )
 
 type Result struct {
@@ -265,6 +283,28 @@ func (vm *VM) Run(ctx context.Context, p *Program, entryName string, budget uint
 			} else {
 				pop()
 			}
+		case OpPushFloat:
+			stack = append(stack, Value{Float, int32(ins.arg)})
+		case OpLoadIdx:
+			i := pop().n
+			if i < 0 || int(i) >= ins.n {
+				return result, ErrIndexOutOfRange
+			}
+			stack = append(stack, locals[ins.arg+int(i)])
+		case OpStoreIdx:
+			v := pop()
+			i := pop().n
+			if i < 0 || int(i) >= ins.n {
+				return result, ErrIndexOutOfRange
+			}
+			locals[ins.arg+int(i)] = v
+		case OpTable:
+			tab := p.tables[ins.arg]
+			i := pop().n
+			if i < 0 || int(i) >= len(tab.data) {
+				return result, ErrIndexOutOfRange
+			}
+			stack = append(stack, Value{tab.t, tab.data[i]})
 		case OpGasLeft:
 			stack = append(stack, IntValue(int32(budget-result.GasUsed)))
 		case OpCall:
