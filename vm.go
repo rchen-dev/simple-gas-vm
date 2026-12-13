@@ -89,13 +89,20 @@ type Config struct {
 	// Costs overrides the default cost of one gas per instruction.
 	// Zero is allowed. MaxFreeInstructions bounds execution without gas usage.
 	Costs map[Opcode]uint32
+	// DenseWeightCost is the gas charged per weight by dense, on top of the
+	// cost of OpDense itself. Nil means DefaultDenseWeightCost.
+	DenseWeightCost *uint32
 }
+
+// DefaultDenseWeightCost is the gas per weight when Config.DenseWeightCost is nil.
+const DefaultDenseWeightCost = 1
 
 type VM struct {
 	caller    any
 	constants map[string]Value
 	functions map[string]HostFunc
 	costs     [opcodeCount]uint32
+	weight    uint32 // gas per dense weight
 }
 
 func (vm *VM) Caller() any { return vm.caller }
@@ -104,6 +111,10 @@ func New(cfg Config) (*VM, error) {
 	vm := &VM{
 		caller: cfg.Caller, constants: make(map[string]Value, len(cfg.Constants)),
 		functions: make(map[string]HostFunc, len(cfg.Functions)),
+		weight:    DefaultDenseWeightCost,
+	}
+	if cfg.DenseWeightCost != nil {
+		vm.weight = *cfg.DenseWeightCost
 	}
 	for op := range vm.costs {
 		vm.costs[op] = 1
@@ -138,7 +149,7 @@ func validName(name string) bool {
 		return false
 	}
 	switch name {
-	case "_", "entry", "int", "int32", "bool", "float", "float32", "true", "false", "gas_left", "tanh", "len":
+	case "_", "entry", "int", "int32", "bool", "float", "float32", "true", "false", "gas_left", "tanh", "len", "dense":
 		return false
 	default:
 		return token.IsIdentifier(name)
@@ -305,6 +316,12 @@ func (vm *VM) Run(ctx context.Context, p *Program, entryName string, budget uint
 				return result, ErrIndexOutOfRange
 			}
 			stack = append(stack, Value{tab.t, tab.data[i]})
+		case OpDense:
+			cost := uint64(vm.weight) * uint64(ins.d.nIn) * uint64(ins.d.nOut)
+			if cost > uint64(budget-result.GasUsed) || !charge(uint32(cost)) {
+				return result, ErrOutOfGas
+			}
+			ins.d.run(locals, p.tables)
 		case OpGasLeft:
 			stack = append(stack, IntValue(int32(budget-result.GasUsed)))
 		case OpCall:

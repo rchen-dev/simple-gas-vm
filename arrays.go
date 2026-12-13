@@ -28,10 +28,52 @@ func (c *compiler) index(n *ast.IndexExpr, depth int) expression {
 	return expression{}
 }
 
-// builtin compiles conversions, tanh and len. ok is false for other names.
+// denseCall compiles dense(out, weights, bias, in).
+func (c *compiler) denseCall(n *ast.CallExpr) {
+	if len(n.Args) != 4 {
+		c.fail(n.Pos(), "dense takes (out, weights, bias, in)")
+	}
+	array := func(e ast.Expr) binding {
+		if id, ok := e.(*ast.Ident); ok {
+			if b, found := c.lookup(id.Name); found && b.array && b.t == Float {
+				return b
+			}
+		}
+		c.fail(e.Pos(), "dense needs a local float array here")
+		return binding{}
+	}
+	tableID := func(e ast.Expr, want int) int {
+		if id, ok := e.(*ast.Ident); ok {
+			_, shadowed := c.lookup(id.Name)
+			if i, found := c.tables[id.Name]; found && !shadowed && c.program.tables[i].t == Float {
+				if got := len(c.program.tables[i].data); got != want {
+					c.fail(e.Pos(), "table %q has %d elements, dense needs %d", id.Name, got, want)
+				}
+				return i
+			}
+		}
+		c.fail(e.Pos(), "dense needs a float constant table here")
+		return 0
+	}
+	out, in := array(n.Args[0]), array(n.Args[3])
+	if out.slot == in.slot {
+		c.fail(n.Pos(), "dense output must be a different array from its input")
+	}
+	if in.n > maxTableLen/out.n {
+		c.fail(n.Pos(), "dense layer is too large")
+	}
+	at := c.emit(OpDense, 0)
+	c.entry.code[at].d = &dense{out: out.slot, nOut: out.n, in: in.slot, nIn: in.n,
+		w: tableID(n.Args[1], in.n*out.n), b: tableID(n.Args[2], out.n)}
+}
+
+// builtin compiles conversions, tanh, len and dense. ok is false for other names.
 func (c *compiler) builtin(n *ast.CallExpr, name string, depth int) (expression, bool) {
 	switch name {
 	case "int", "int32", "float", "float32", "tanh":
+	case "dense":
+		c.denseCall(n)
+		return expression{t: Void}, true
 	case "len":
 		if len(n.Args) != 1 {
 			c.fail(n.Pos(), "len takes one array or table")

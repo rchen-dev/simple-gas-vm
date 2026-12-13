@@ -63,6 +63,7 @@ const (
 	OpLoadIdx  // pops index; arg: first slot, n: array length
 	OpStoreIdx // pops value, then index
 	OpTable    // pops index; arg: constant table number
+	OpDense    // out = weights*in + bias over local float arrays and float tables
 	opcodeCount
 )
 
@@ -208,6 +209,52 @@ type instruction struct {
 	op  Opcode
 	arg int
 	n   int // array length for OpLoadIdx and OpStoreIdx
+	d   *dense
+}
+
+// dense describes one OpDense layer: first local slot and length of the output
+// and input arrays, and the table numbers of the weights and biases.
+type dense struct{ out, nOut, in, nIn, w, b int }
+
+func (d *dense) fields() []*int { return []*int{&d.out, &d.nOut, &d.in, &d.nIn, &d.w, &d.b} }
+
+// valid reports whether d stays inside locals and tables, with matching shapes,
+// float elements and output that does not overlap the input.
+func (d *dense) valid(locals []Type, tables []table) bool {
+	floats := func(first, n int) bool {
+		if first < 0 || n < 1 || n > len(locals) || first > len(locals)-n {
+			return false
+		}
+		for _, t := range locals[first : first+n] {
+			if t != Float {
+				return false
+			}
+		}
+		return true
+	}
+	floatTable := func(i, n int) bool {
+		return i >= 0 && i < len(tables) && tables[i].t == Float && len(tables[i].data) == n
+	}
+	return floats(d.out, d.nOut) && floats(d.in, d.nIn) &&
+		(d.out+d.nOut <= d.in || d.in+d.nIn <= d.out) &&
+		d.nIn <= maxTableLen/d.nOut &&
+		floatTable(d.w, d.nIn*d.nOut) && floatTable(d.b, d.nOut)
+}
+
+// run computes the layer. Weights are row-major, one row of inputs per output.
+// The explicit float32 conversion forbids fused multiply-add, so every
+// architecture rounds the same way.
+func (d *dense) run(locals []Value, tables []table) {
+	w, bias := tables[d.w].data, tables[d.b].data
+	in := locals[d.in : d.in+d.nIn]
+	for o := 0; o < d.nOut; o++ {
+		s := math.Float32frombits(uint32(bias[o]))
+		row := w[o*d.nIn : (o+1)*d.nIn]
+		for i, x := range in {
+			s += float32(math.Float32frombits(uint32(row[i])) * x.float())
+		}
+		locals[d.out+o] = FloatValue(s)
+	}
 }
 
 // table is a read-only constant array shared by all entries of a program.
@@ -298,6 +345,10 @@ func (p *Program) MarshalBinary() ([]byte, error) {
 			case OpLoadIdx, OpStoreIdx:
 				writeCount(ins.arg)
 				writeCount(ins.n)
+			case OpDense:
+				for _, f := range ins.d.fields() {
+					writeCount(*f)
+				}
 			case OpPushBool, OpReturn:
 				data = append(data, byte(ins.arg))
 			}
@@ -431,6 +482,11 @@ func Load(data []byte) (*Program, error) {
 			case OpLoadIdx, OpStoreIdx:
 				ins.arg = d.count(maxLocals)
 				ins.n = d.count(maxLocals)
+			case OpDense:
+				ins.d = &dense{}
+				for _, f := range ins.d.fields() {
+					*f = d.count(maxTableLen)
+				}
 			case OpPushBool, OpReturn:
 				ins.arg = int(d.octet())
 			}
@@ -481,6 +537,10 @@ func verify(e *entryPoint, hosts []hostRef, tables []table, topLevel bool) bool 
 					return false
 				}
 			}
+		case OpDense:
+			if ins.d == nil || !ins.d.valid(e.locals, tables) {
+				return false
+			}
 		case OpPushBool, OpReturn:
 			if ins.arg < 0 || ins.arg > 1 {
 				return false
@@ -522,6 +582,7 @@ func verify(e *entryPoint, hosts []hostRef, tables []table, topLevel bool) bool 
 		}
 		ins := e.code[pc]
 		switch ins.op {
+		case OpDense: // works on locals only; the operand stack is unchanged
 		case OpPushInt, OpGasLeft:
 			stack = append(stack, Int)
 		case OpPushBool:
