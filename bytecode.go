@@ -306,6 +306,25 @@ func (d *dense) run(locals []Value, tables []table) {
 	}
 }
 
+// observe shows a layer that has just run to a hook, and keeps what the hook
+// changed in the output.
+func (p *Program) observe(hook func(DenseCall), d *dense, locals []Value) {
+	call := DenseCall{In: make([]float32, d.nIn), Out: make([]float32, d.nOut)}
+	if p.names != nil {
+		call.Weights, call.Biases = p.names[d.w], p.names[d.b]
+	}
+	for i := range call.In {
+		call.In[i] = locals[d.in+i].float()
+	}
+	for o := range call.Out {
+		call.Out[o] = locals[d.out+o].float()
+	}
+	hook(call)
+	for o, v := range call.Out {
+		locals[d.out+o] = FloatValue(v)
+	}
+}
+
 // table is a read-only constant array shared by all entries of a program.
 type table struct {
 	t    Type
@@ -369,6 +388,7 @@ type Program struct {
 	entries map[string]*entryPoint
 	hosts   []hostRef
 	tables  []table
+	names   []string // of the tables; nil in programs loaded from bytecode
 }
 
 func (p *Program) MarshalBinary() ([]byte, error) {

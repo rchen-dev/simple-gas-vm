@@ -117,3 +117,65 @@ func TestDenseLoadIsSafe(t *testing.T) {
 		}
 	}
 }
+
+func TestDenseHook(t *testing.T) {
+	vm, _ := New(Config{})
+	p, err := vm.Compile(denseSource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := p.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls []DenseCall
+	hook := func(c DenseCall) {
+		calls = append(calls, DenseCall{c.Weights, c.Biases, append([]float32(nil), c.In...), append([]float32(nil), c.Out...)})
+		c.Out[1] = 7 // steer the result
+	}
+	for _, prog := range []*Program{p, loaded} {
+		calls = nil
+		r, err := denseRun(t, Config{Dense: hook}, prog, 1000, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := r.Value.Float32(); got != 7 {
+			t.Fatalf("result %v, want the changed output 7", got)
+		}
+		if len(calls) != 1 {
+			t.Fatalf("%d calls, want 1", len(calls))
+		}
+		c := calls[0]
+		names := prog == p
+		if (c.Weights == "w" && c.Biases == "b") != names || (c.Weights == "" && c.Biases == "") == names {
+			t.Errorf("names %q and %q", c.Weights, c.Biases)
+		}
+		if want := []float32{1, 10, 100}; !equalFloats(c.In, want) {
+			t.Errorf("input %v, want %v", c.In, want)
+		}
+		if want := []float32{321.5, 653}; !equalFloats(c.Out, want) {
+			t.Errorf("output %v, want %v", c.Out, want)
+		}
+	}
+	// Without a hook nothing changes.
+	r, err := denseRun(t, Config{}, p, 1000, 1)
+	if got, _ := r.Value.Float32(); err != nil || got != 653 {
+		t.Fatalf("got %v, %v without a hook", got, err)
+	}
+}
+
+func equalFloats(a, b []float32) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
