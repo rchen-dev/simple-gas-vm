@@ -167,9 +167,11 @@ func (c *compiler) scriptType(expr ast.Expr) Type {
 			return Bool
 		case "float", "float32":
 			return Float
+		case "coord":
+			return Coord
 		}
 	}
-	c.fail(expr.Pos(), "expected int, int32, float, float32, or bool")
+	c.fail(expr.Pos(), "expected int, int32, float, float32, bool, or coord")
 	return Void
 }
 
@@ -312,6 +314,11 @@ var floatOps = map[token.Token]Opcode{
 	token.EQL: OpFEq, token.NEQ: OpFNe, token.LSS: OpFLt, token.LEQ: OpFLe, token.GTR: OpFGt, token.GEQ: OpFGe,
 }
 
+var coordOps = map[token.Token]Opcode{
+	token.ADD: OpCoordAdd, token.SUB: OpCoordSub, token.MUL: OpCoordMul, token.QUO: OpCoordDiv,
+	token.EQL: OpEq, token.NEQ: OpNe,
+}
+
 var binaryOps = map[token.Token]Opcode{
 	token.ADD: OpAdd, token.SUB: OpSub, token.MUL: OpMul, token.QUO: OpDiv, token.REM: OpMod,
 	token.AND: OpBitAnd, token.OR: OpBitOr, token.XOR: OpBitXor, token.AND_NOT: OpBitClear,
@@ -331,8 +338,11 @@ func (c *compiler) literal(v Value) expression {
 		op = OpPushBool
 	case Float:
 		op = OpPushFloat
+	case Coord:
+		op = OpPushCoord
 	}
-	c.emit(op, int(v.n))
+	at := c.emit(op, int(v.n))
+	c.entry.code[at].n = int(v.y)
 	return expression{v.t, v}
 }
 
@@ -394,6 +404,11 @@ func (c *compiler) expr(node ast.Expr, depth int) expression {
 		}
 	case *ast.IndexExpr:
 		return c.index(n, next)
+	case *ast.SelectorExpr:
+		a := c.expr(n.X, next)
+		c.need(n.X.Pos(), a.t, Coord)
+		get, _ := c.part(n)
+		return c.apply(get, start, a)
 	case *ast.Ident:
 		if b, ok := c.lookup(n.Name); ok {
 			if b.array {
@@ -409,7 +424,7 @@ func (c *compiler) expr(node ast.Expr, depth int) expression {
 		if v, ok := c.vm.constants[n.Name]; ok {
 			return c.literal(v)
 		}
-		if _, ok := c.tables[n.Name]; ok {
+		if _, ok := c.table(n.Name); ok {
 			c.fail(n.Pos(), "table %q must be indexed", n.Name)
 		}
 		c.fail(n.Pos(), "unknown variable or constant %q", n.Name)
@@ -429,13 +444,16 @@ func (c *compiler) expr(node ast.Expr, depth int) expression {
 		op := OpNeg
 		switch n.Op {
 		case token.ADD:
-			if a.t != Float {
+			if a.t != Float && a.t != Coord {
 				c.need(n.Pos(), a.t, Int)
 			}
 			return a
 		case token.SUB:
-			if a.t == Float {
+			switch a.t {
+			case Float:
 				op = OpFNeg
+			case Coord:
+				op = OpCoordNeg
 			}
 		case token.XOR:
 			op = OpBitNot
@@ -444,21 +462,18 @@ func (c *compiler) expr(node ast.Expr, depth int) expression {
 		}
 		want, _ := operator(op)
 		c.need(n.Pos(), a.t, want)
-		if a.constant.t != Void {
-			v, _ := evaluate(op, a.constant, a.constant)
-			c.entry.code = c.entry.code[:start]
-			return c.literal(v)
-		}
-		c.emit(op, 0)
-		return expression{t: operatorResult(op)}
+		return c.apply(op, start, a)
 	case *ast.BinaryExpr:
 		left := c.expr(n.X, next)
 		if n.Op == token.LAND || n.Op == token.LOR {
 			return c.logical(n, left, start, next)
 		}
 		op, ok := binaryOps[n.Op]
-		if left.t == Float {
+		switch left.t {
+		case Float:
 			op, ok = floatOps[n.Op]
+		case Coord:
+			op, ok = coordOps[n.Op]
 		}
 		if !ok {
 			c.fail(n.Pos(), "unsupported binary operator %s for %s", n.Op, left.t)
@@ -472,7 +487,7 @@ func (c *compiler) expr(node ast.Expr, depth int) expression {
 			}
 		}
 		c.need(n.X.Pos(), left.t, want)
-		c.need(n.Y.Pos(), right.t, want)
+		c.need(n.Y.Pos(), right.t, rightOperand(op, want))
 		if left.constant.t != Void && right.constant.t != Void {
 			if v, err := evaluate(op, left.constant, right.constant); err == nil {
 				c.entry.code = c.entry.code[:start]
@@ -484,6 +499,31 @@ func (c *compiler) expr(node ast.Expr, depth int) expression {
 	}
 	c.fail(node.Pos(), "unsupported expression")
 	return expression{}
+}
+
+// apply emits a unary operator, or its result if the operand, whose code began
+// at start, is constant.
+func (c *compiler) apply(op Opcode, start int, a expression) expression {
+	if a.constant.t != Void {
+		v, _ := evaluate(op, a.constant, a.constant)
+		c.entry.code = c.entry.code[:start]
+		return c.literal(v)
+	}
+	c.emit(op, 0)
+	return expression{t: operatorResult(op)}
+}
+
+// part returns the operators that read and replace the part of a coordinate
+// that n names.
+func (c *compiler) part(n *ast.SelectorExpr) (get, set Opcode) {
+	switch n.Sel.Name {
+	case "x":
+		return OpCoordX, OpCoordWithX
+	case "y":
+		return OpCoordY, OpCoordWithY
+	}
+	c.fail(n.Sel.Pos(), "a coord has x and y, not %q", n.Sel.Name)
+	return 0, 0
 }
 
 func (c *compiler) logical(n *ast.BinaryExpr, left expression, start, depth int) expression {

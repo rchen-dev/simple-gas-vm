@@ -60,15 +60,26 @@ const (
 	OpTanh
 	OpIntToFloat
 	OpFloatToInt
-	OpLoadIdx  // pops index; arg: first slot, n: array length
-	OpStoreIdx // pops value, then index
-	OpTable    // pops index; arg: constant table number
-	OpDense    // out = weights*in + bias over local float arrays and float tables
+	OpLoadIdx   // pops index; arg: first slot, n: array length
+	OpStoreIdx  // pops value, then index
+	OpTable     // pops index; arg: constant table number
+	OpDense     // out = weights*in + bias over local float arrays and float tables
+	OpPushCoord // arg: x, n: y
+	OpCoord     // pops y, then x
+	OpCoordX
+	OpCoordY
+	OpCoordWithX // pops an int, then a coord whose x it replaces
+	OpCoordWithY
+	OpCoordAdd
+	OpCoordSub
+	OpCoordMul // coord * int
+	OpCoordDiv // coord / int
+	OpCoordNeg
 	opcodeCount
 )
 
-// operator reports the operand type of a stack operator and whether it takes
-// one operand. Void means either type is accepted if both operands match.
+// operator reports the type of the left operand of a stack operator and whether
+// it takes only one. Void means any type is accepted if both operands match.
 func operator(op Opcode) (Type, bool) {
 	switch op {
 	case OpNeg, OpBitNot, OpIntToFloat:
@@ -79,11 +90,24 @@ func operator(op Opcode) (Type, bool) {
 		return Float, true
 	case OpEq, OpNe:
 		return Void, false
+	case OpCoordX, OpCoordY, OpCoordNeg:
+		return Coord, true
+	case OpCoordWithX, OpCoordWithY, OpCoordAdd, OpCoordSub, OpCoordMul, OpCoordDiv:
+		return Coord, false
 	case OpFAdd, OpFSub, OpFMul, OpFDiv, OpFEq, OpFNe, OpFLt, OpFLe, OpFGt, OpFGe:
 		return Float, false
 	default:
 		return Int, false
 	}
+}
+
+// rightOperand returns the type of the right operand of a binary operator.
+func rightOperand(op Opcode, left Type) Type {
+	switch op {
+	case OpCoordWithX, OpCoordWithY, OpCoordMul, OpCoordDiv:
+		return Int
+	}
+	return left
 }
 
 func operatorResult(op Opcode) Type {
@@ -92,6 +116,8 @@ func operatorResult(op Opcode) Type {
 		return Bool
 	case OpFAdd, OpFSub, OpFMul, OpFDiv, OpFNeg, OpTanh, OpIntToFloat:
 		return Float
+	case OpCoord, OpCoordWithX, OpCoordWithY, OpCoordAdd, OpCoordSub, OpCoordMul, OpCoordDiv, OpCoordNeg:
+		return Coord
 	default:
 		return Int
 	}
@@ -178,9 +204,9 @@ func evaluate(op Opcode, a, b Value) (Value, error) {
 	case OpNot:
 		return BoolValue(y == 0), nil
 	case OpEq:
-		return BoolValue(x == y), nil
+		return BoolValue(x == y && a.y == b.y), nil
 	case OpNe:
-		return BoolValue(x != y), nil
+		return BoolValue(x != y || a.y != b.y), nil
 	case OpLt:
 		return BoolValue(x < y), nil
 	case OpLe:
@@ -189,6 +215,29 @@ func evaluate(op Opcode, a, b Value) (Value, error) {
 		return BoolValue(x > y), nil
 	case OpGe:
 		return BoolValue(x >= y), nil
+	case OpCoord:
+		return CoordValue(x, y), nil
+	case OpCoordX:
+		return IntValue(b.n), nil
+	case OpCoordY:
+		return IntValue(b.y), nil
+	case OpCoordWithX:
+		return CoordValue(b.n, a.y), nil
+	case OpCoordWithY:
+		return CoordValue(a.n, b.n), nil
+	case OpCoordAdd:
+		return CoordValue(a.n+b.n, a.y+b.y), nil
+	case OpCoordSub:
+		return CoordValue(a.n-b.n, a.y-b.y), nil
+	case OpCoordMul:
+		return CoordValue(a.n*b.n, a.y*b.n), nil
+	case OpCoordDiv:
+		if b.n == 0 {
+			return Value{}, ErrDivisionByZero
+		}
+		return CoordValue(a.n/b.n, a.y/b.n), nil
+	case OpCoordNeg:
+		return CoordValue(-b.n, -b.y), nil
 	default:
 		return Value{}, ErrInvalidBytecode
 	}
@@ -208,7 +257,7 @@ const (
 type instruction struct {
 	op  Opcode
 	arg int
-	n   int // array length for OpLoadIdx and OpStoreIdx
+	n   int // array length for OpLoadIdx and OpStoreIdx, y for OpPushCoord
 	d   *dense
 }
 
@@ -260,7 +309,46 @@ func (d *dense) run(locals []Value, tables []table) {
 // table is a read-only constant array shared by all entries of a program.
 type table struct {
 	t    Type
-	data []int32 // ints, bools (0/1) or float bits
+	data []int32 // ints, bools (0/1), float bits or the x of coordinates
+	y    []int32 // the y of coordinates, otherwise nil
+}
+
+func (tab *table) at(i int) Value {
+	if tab.t == Coord {
+		return CoordValue(tab.data[i], tab.y[i])
+	}
+	return Value{t: tab.t, n: tab.data[i]}
+}
+
+// makeTable returns a table of n zeros.
+func makeTable(t Type, n int) table {
+	tab := table{t: t, data: make([]int32, n)}
+	if t == Coord {
+		tab.y = make([]int32, n)
+	}
+	return tab
+}
+
+func (tab *table) set(i int, v Value) {
+	tab.data[i] = v.n
+	if tab.t == Coord {
+		tab.y[i] = v.y
+	}
+}
+
+// newTable builds a table from values of one type.
+func newTable(values []Value) (table, bool) {
+	if len(values) == 0 || len(values) > maxTableLen || !isValueType(values[0].t) {
+		return table{}, false
+	}
+	tab := makeTable(values[0].t, len(values))
+	for i, v := range values {
+		if v.t != tab.t {
+			return table{}, false
+		}
+		tab.set(i, v)
+	}
+	return tab, true
 }
 
 type hostRef struct {
@@ -293,12 +381,15 @@ func (p *Program) MarshalBinary() ([]byte, error) {
 	for _, tab := range p.tables {
 		data = append(data, byte(tab.t))
 		writeCount(len(tab.data))
-		for _, v := range tab.data {
+		for i, v := range tab.data {
 			switch tab.t {
 			case Float:
 				data = binary.LittleEndian.AppendUint32(data, uint32(v))
 			case Bool:
 				data = append(data, byte(v))
+			case Coord:
+				data = binary.AppendVarint(data, int64(v))
+				data = binary.AppendVarint(data, int64(tab.y[i]))
 			default:
 				data = binary.AppendVarint(data, int64(v))
 			}
@@ -338,6 +429,9 @@ func (p *Program) MarshalBinary() ([]byte, error) {
 			switch ins.op {
 			case OpPushInt, OpPushFloat:
 				data = binary.AppendVarint(data, int64(ins.arg))
+			case OpPushCoord:
+				data = binary.AppendVarint(data, int64(ins.arg))
+				data = binary.AppendVarint(data, int64(ins.n))
 			case OpJump, OpJumpFalse, OpJumpTrue, OpAndThen, OpOrElse:
 				data = binary.AppendVarint(data, int64(ins.arg-pc))
 			case OpLoad, OpStore, OpCall, OpTable:
@@ -426,12 +520,12 @@ func Load(data []byte) (*Program, error) {
 	p := &Program{entries: make(map[string]*entryPoint)}
 	if !v1 {
 		for n := d.count(maxItems); n > 0 && !d.bad; n-- {
-			tab := table{t: Type(d.octet())}
+			t := Type(d.octet())
 			count := d.count(maxTableLen)
-			if !isValueType(tab.t) || count > d.Len() {
+			if !isValueType(t) || count > d.Len() {
 				return nil, ErrInvalidBytecode
 			}
-			tab.data = make([]int32, count)
+			tab := makeTable(t, count)
 			for i := range tab.data {
 				switch tab.t {
 				case Float:
@@ -443,6 +537,9 @@ func Load(data []byte) (*Program, error) {
 					if tab.data[i] = int32(d.octet()); tab.data[i] > 1 {
 						d.bad = true
 					}
+				case Coord:
+					tab.data[i] = int32(d.signed(math.MinInt32, math.MaxInt32))
+					tab.y[i] = int32(d.signed(math.MinInt32, math.MaxInt32))
 				default:
 					tab.data[i] = int32(d.signed(math.MinInt32, math.MaxInt32))
 				}
@@ -475,6 +572,9 @@ func Load(data []byte) (*Program, error) {
 			switch ins.op {
 			case OpPushInt, OpPushFloat:
 				ins.arg = d.signed(math.MinInt32, math.MaxInt32)
+			case OpPushCoord:
+				ins.arg = d.signed(math.MinInt32, math.MaxInt32)
+				ins.n = d.signed(math.MinInt32, math.MaxInt32)
 			case OpJump, OpJumpFalse, OpJumpTrue, OpAndThen, OpOrElse:
 				ins.arg = pc + d.signed(-maxCode, maxCode)
 			case OpLoad, OpStore, OpCall, OpTable:
@@ -589,6 +689,8 @@ func verify(e *entryPoint, hosts []hostRef, tables []table, topLevel bool) bool 
 			stack = append(stack, Bool)
 		case OpPushFloat:
 			stack = append(stack, Float)
+		case OpPushCoord:
+			stack = append(stack, Coord)
 		case OpLoadIdx:
 			if !pop(Int) {
 				return false
@@ -647,7 +749,7 @@ func verify(e *entryPoint, hosts []hostRef, tables []table, topLevel bool) bool 
 			if want == Void && len(stack) >= 1 {
 				want = stack[len(stack)-1]
 			}
-			if !pop(want) || (!unary && !pop(want)) {
+			if (!unary && !pop(rightOperand(ins.op, want))) || !pop(want) {
 				return false
 			}
 			stack = append(stack, operatorResult(ins.op))

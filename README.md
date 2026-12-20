@@ -29,7 +29,7 @@ for gas_left() > 16 {
 
 ## Script language
 
-- Values are signed 32-bit `int` (also spelled `int32`), `bool`, and 32-bit `float` (also `float32`). See [Floats, arrays and tables](#floats-arrays-and-tables). Integer arithmetic wraps, right shifts are arithmetic, and division or remainder by zero and negative shifts fail the run.
+- Values are signed 32-bit `int` (also spelled `int32`), `bool`, 32-bit `float` (also `float32`), and `coord`, a pair of ints. See [Floats, arrays and tables](#floats-arrays-and-tables) and [Coordinates](#coordinates). Integer arithmetic wraps, right shifts are arithmetic, and division or remainder by zero and negative shifts fail the run.
 - Scripts support scoped locals with `:=`, assignment, compound assignment, `++` and `--`, and Go operator precedence. Logical `&&` and `||` short-circuit. Locals live for one run.
 - Control flow includes `if`/`else`, condition-only and three-clause `for` loops, `switch` with multiple expressions per case and optional `default`, unlabeled `break` and `continue`, and `return`. A switch evaluates its tag once and tests cases in order, exiting after the first match.
 - The top-level script may return a value or finish without one. Put named entries after top-level statements. For example, `entry decide(square int) bool { return threats(square) == 0 }` defines a host-callable entry with one argument and one result. Entries may also omit a return type. Script calls are limited to Go-registered helpers and `gas_left()`.
@@ -41,8 +41,23 @@ for gas_left() > 16 {
 - Fixed-size local arrays: `h := [64]float{}` or `var h [64]float`, then `h[i]`, `h[i] = v`, `h[i] += v`, `len(h)`. An index outside the array fails the run with `ErrIndexOutOfRange`. Each element uses one local slot (65,536 slots per entry).
 - Constant tables: a top-level statement with elements, `w := [...]float{0.5, -1, 2}` or `var w = [3]int{1, 2, 3}`, defines a read-only array shared by every entry in the program. Elements are literals, and `[N]` may exceed the element count to zero-pad. Tables are stored in the bytecode (up to 1,048,576 elements each), so loops over trained weights stay small. `w[i]` costs one table opcode, with the same bounds check.
 - `dense(out, w, b, in)` computes one fully connected layer: `out[o] = b[o] + sum_i w[o*len(in)+i] * in[i]`. `out` and `in` are different local float arrays; `w` and `b` are float tables of length `len(out)*len(in)` and `len(out)`. Shapes are checked at compile and load time. It costs the `OpDense` price plus `Config.DenseWeightCost` per weight (default 1), charged before the layer runs. Multiply and add are never fused, so a layer gives the same bits on every architecture.
-- Bytecode version 2 adds a table section. Version 1 bytecode still loads.
+- Bytecode version 2 adds a table section. Version 1 bytecode still loads. Programs that use coordinates need v1.2 or later to load; all others are encoded as before.
 - Float `tanh` uses Go's `math.Tanh` and the other float operations are plain float32 arithmetic, so results are reproducible on the same architecture. A compiler that fuses multiply-add on another architecture could differ in the last bit.
+
+## Coordinates
+
+- `coord(x, y)` makes a coordinate from two ints. `p.x` and `p.y` read its parts, and `p.x = 3`, `p.y += 2` and `p.x++` change one part of a local.
+- `p + q`, `p - q`, `-p`, `p * n` and `p / n` work on both parts at once and follow the rules of int arithmetic. `p == q` and `p != q` compare both parts. The int in `p * n` goes on the right.
+- Coordinates work wherever other values do: locals, arrays (`path := [8]coord{}`), constant tables (`posts := [...]coord{coord(1, 2), coord(3, 4)}`), `switch`, entry arguments and results, and host constants, parameters and results. In Go, use `CoordValue(x, y)` and `value.Coord()`.
+- Each operation is one opcode, so `p + q` costs as much as adding two ints.
+
+## Host data
+
+- `Config.Constants` are compiled into programs and take part in constant folding.
+- `Config.Tables` are read-only arrays, which scripts use like their own constant tables: `starts[i]`, `len(starts)`. They are compiled into the programs that use them.
+- `HostFunc.Live` points to a value that the host owns and may change, even from a callback during a run. Scripts read it like a function without arguments, as in `ammo()`, and always see the current value. No callback runs and the call opcode is not charged, so a live value costs exactly its `Gas`, which may be 0.
+
+To make constants free as well, set the costs of `OpPushInt`, `OpPushBool`, `OpPushFloat` and `OpPushCoord` to 0. Literals are then free too.
 
 ## Metering and limits
 

@@ -25,6 +25,14 @@ func (c *compiler) statement(node ast.Stmt) {
 	case *ast.AssignStmt:
 		c.assign(n)
 	case *ast.IncDecStmt:
+		if sel, ok := n.X.(*ast.SelectorExpr); ok {
+			tok := token.ADD_ASSIGN
+			if n.Tok == token.DEC {
+				tok = token.SUB_ASSIGN
+			}
+			c.assignPart(sel, tok, &ast.BasicLit{ValuePos: n.TokPos, Kind: token.INT, Value: "1"})
+			return
+		}
 		b := c.assignedLocal(n.X)
 		c.need(n.Pos(), b.t, Int)
 		c.emit(OpLoad, b.slot)
@@ -116,6 +124,10 @@ func (c *compiler) assign(n *ast.AssignStmt) {
 		c.assignIndex(n, ix)
 		return
 	}
+	if sel, ok := lhs.(*ast.SelectorExpr); ok {
+		c.assignPart(sel, n.Tok, rhs)
+		return
+	}
 	if n.Tok == token.DEFINE {
 		id, ok := lhs.(*ast.Ident)
 		if !ok {
@@ -141,9 +153,10 @@ func (c *compiler) assign(n *ast.AssignStmt) {
 	if n.Tok == token.ASSIGN {
 		c.need(rhs.Pos(), c.expr(rhs, 0).t, b.t)
 	} else {
+		op := c.compoundOp(lhs.Pos(), n.Tok, b.t)
 		c.emit(OpLoad, b.slot)
-		c.need(rhs.Pos(), c.expr(rhs, 0).t, b.t)
-		c.emit(c.compoundOp(lhs.Pos(), n.Tok, b.t), 0)
+		c.need(rhs.Pos(), c.expr(rhs, 0).t, rightOperand(op, b.t))
+		c.emit(op, 0)
 	}
 	c.emit(OpStore, b.slot)
 }
@@ -152,14 +165,39 @@ var floatCompoundOps = map[token.Token]Opcode{
 	token.ADD_ASSIGN: OpFAdd, token.SUB_ASSIGN: OpFSub, token.MUL_ASSIGN: OpFMul, token.QUO_ASSIGN: OpFDiv,
 }
 
+var coordCompoundOps = map[token.Token]Opcode{
+	token.ADD_ASSIGN: OpCoordAdd, token.SUB_ASSIGN: OpCoordSub, token.MUL_ASSIGN: OpCoordMul, token.QUO_ASSIGN: OpCoordDiv,
+}
+
+// assignPart compiles p.x = v and p.x op= v for a local coord.
+func (c *compiler) assignPart(sel *ast.SelectorExpr, tok token.Token, rhs ast.Expr) {
+	b := c.assignedLocal(sel.X)
+	c.need(sel.X.Pos(), b.t, Coord)
+	get, set := c.part(sel)
+	c.emit(OpLoad, b.slot)
+	if tok == token.ASSIGN {
+		c.need(rhs.Pos(), c.expr(rhs, 0).t, Int)
+	} else {
+		op := c.compoundOp(sel.Pos(), tok, Int)
+		c.emit(OpLoad, b.slot)
+		c.emit(get, 0)
+		c.need(rhs.Pos(), c.expr(rhs, 0).t, Int)
+		c.emit(op, 0)
+	}
+	c.emit(set, 0)
+	c.emit(OpStore, b.slot)
+}
+
 func (c *compiler) compoundOp(pos token.Pos, tok token.Token, t Type) Opcode {
 	ops := compoundOps
 	switch t {
 	case Float:
 		ops = floatCompoundOps
+	case Coord:
+		ops = coordCompoundOps
 	case Int:
 	default:
-		c.fail(pos, "compound assignment requires int or float")
+		c.fail(pos, "compound assignment requires int, float or coord")
 	}
 	op, ok := ops[tok]
 	if !ok {
@@ -190,7 +228,7 @@ func (c *compiler) assignIndex(n *ast.AssignStmt, ix *ast.IndexExpr) {
 	c.emit(OpLoad, tmp)
 	c.emit(OpLoad, tmp)
 	c.emitArray(OpLoadIdx, b.slot, b.n)
-	c.need(n.Rhs[0].Pos(), c.expr(n.Rhs[0], 0).t, b.t)
+	c.need(n.Rhs[0].Pos(), c.expr(n.Rhs[0], 0).t, rightOperand(op, b.t))
 	c.emit(op, 0)
 	c.emitArray(OpStoreIdx, b.slot, b.n)
 }
@@ -325,7 +363,7 @@ func (c *compiler) switchStmt(n *ast.SwitchStmt) {
 		start := c.pc()
 		tag = c.expr(n.Tag, 0)
 		if tag.t == Void || tag.t == Float {
-			c.fail(n.Tag.Pos(), "switch requires an int or bool value")
+			c.fail(n.Tag.Pos(), "switch requires an int, bool or coord value")
 		}
 		if tag.constant.t != Void {
 			c.entry.code = c.entry.code[:start]

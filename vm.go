@@ -16,6 +16,7 @@ const (
 	Int
 	Bool
 	Float
+	Coord
 )
 
 func (t Type) String() string {
@@ -28,37 +29,46 @@ func (t Type) String() string {
 		return "bool"
 	case Float:
 		return "float"
+	case Coord:
+		return "coord"
 	default:
 		return "invalid"
 	}
 }
 
-// Value holds a signed 32-bit integer, a boolean, a 32-bit float, or a void
-// result. Floats are stored as their IEEE 754 bits.
+// Value holds a signed 32-bit integer, a boolean, a 32-bit float, a coordinate,
+// or a void result. Floats are stored as their IEEE 754 bits.
 type Value struct {
 	t Type
-	n int32
+	n int32 // x of a coordinate
+	y int32 // zero unless t is Coord
 }
+
+// CoordValue returns the pair (x, y).
+func CoordValue(x, y int32) Value { return Value{Coord, x, y} }
+
+// Coord returns both parts of the value when it has type Coord.
+func (v Value) Coord() (x, y int32, ok bool) { return v.n, v.y, v.t == Coord }
 
 // FloatValue wraps f. NaNs are canonicalized so results do not depend on the
 // payload an architecture happens to produce.
 func FloatValue(f float32) Value {
 	if f != f {
-		return Value{Float, int32(0x7fc00000)}
+		return Value{t: Float, n: 0x7fc00000}
 	}
-	return Value{Float, int32(math.Float32bits(f))}
+	return Value{t: Float, n: int32(math.Float32bits(f))}
 }
 
 // Float32 returns the value as a float32 when it has type Float.
 func (v Value) Float32() (float32, bool) { return v.float(), v.t == Float }
 func (v Value) float() float32           { return math.Float32frombits(uint32(v.n)) }
 
-func IntValue(n int32) Value { return Value{Int, n} }
+func IntValue(n int32) Value { return Value{t: Int, n: n} }
 func BoolValue(b bool) Value {
 	if b {
-		return Value{Bool, 1}
+		return Value{t: Bool, n: 1}
 	}
-	return Value{Bool, 0}
+	return Value{t: Bool}
 }
 func (v Value) Type() Type           { return v.t }
 func (v Value) Int32() (int32, bool) { return v.n, v.t == Int }
@@ -80,11 +90,22 @@ type HostFunc struct {
 	// Run is called only after the entire quoted charge has been paid.
 	Quote func(CallContext, []Value) (uint32, error)
 	Run   func(CallContext, []Value) (Value, error)
+	// Live, when set, makes the function a plain read of a value that the host
+	// owns. Params must be empty, Result must be the type of the value, and Run
+	// and Quote must be nil. A read costs Gas and nothing for the call itself,
+	// so with Gas 0 it is free. The host may change the value between runs and
+	// from its callbacks, but not its type, and not while another goroutine
+	// runs this VM.
+	Live *Value
 }
 
 type Config struct {
 	Caller    any
 	Constants map[string]Value
+	// Tables are read-only arrays that scripts use like constant tables of their
+	// own. The elements of a table must have one type. Like constants, they are
+	// copied into the programs that use them.
+	Tables    map[string][]Value
 	Functions map[string]HostFunc
 	// Costs overrides the default cost of one gas per instruction.
 	// Zero is allowed. MaxFreeInstructions bounds execution without gas usage.
@@ -100,6 +121,7 @@ const DefaultDenseWeightCost = 1
 type VM struct {
 	caller    any
 	constants map[string]Value
+	tables    map[string]table
 	functions map[string]HostFunc
 	costs     [opcodeCount]uint32
 	weight    uint32 // gas per dense weight
@@ -111,6 +133,7 @@ func New(cfg Config) (*VM, error) {
 	vm := &VM{
 		caller: cfg.Caller, constants: make(map[string]Value, len(cfg.Constants)),
 		functions: make(map[string]HostFunc, len(cfg.Functions)),
+		tables:    make(map[string]table, len(cfg.Tables)),
 		weight:    DefaultDenseWeightCost,
 	}
 	if cfg.DenseWeightCost != nil {
@@ -131,11 +154,25 @@ func New(cfg Config) (*VM, error) {
 		}
 		vm.constants[name] = value
 	}
-	for name, fn := range cfg.Functions {
-		if !validName(name) || fn.Run == nil || !validSignature(fn.Params, fn.Result) {
-			return nil, fmt.Errorf("invalid host function %q", name)
+	for name, values := range cfg.Tables {
+		tab, ok := newTable(values)
+		if !ok || !validName(name) {
+			return nil, fmt.Errorf("invalid table %q", name)
 		}
 		if _, ok := vm.constants[name]; ok {
+			return nil, fmt.Errorf("duplicate host name %q", name)
+		}
+		vm.tables[name] = tab
+	}
+	for name, fn := range cfg.Functions {
+		if !validName(name) || (fn.Run == nil) == (fn.Live == nil) || !validSignature(fn.Params, fn.Result) {
+			return nil, fmt.Errorf("invalid host function %q", name)
+		}
+		if fn.Live != nil && (len(fn.Params) != 0 || fn.Quote != nil || fn.Result == Void || fn.Live.t != fn.Result) {
+			return nil, fmt.Errorf("invalid live value %q", name)
+		}
+		_, constant := vm.constants[name]
+		if _, ok := vm.tables[name]; ok || constant {
 			return nil, fmt.Errorf("duplicate host name %q", name)
 		}
 		fn.Params = append([]Type(nil), fn.Params...)
@@ -149,17 +186,17 @@ func validName(name string) bool {
 		return false
 	}
 	switch name {
-	case "_", "entry", "int", "int32", "bool", "float", "float32", "true", "false", "gas_left", "tanh", "len", "dense":
+	case "_", "entry", "int", "int32", "bool", "float", "float32", "coord", "true", "false", "gas_left", "tanh", "len", "dense":
 		return false
 	default:
 		return token.IsIdentifier(name)
 	}
 }
 
-func isValueType(t Type) bool { return t == Int || t == Bool || t == Float }
+func isValueType(t Type) bool { return t >= Int && t <= Coord }
 
 func validSignature(params []Type, result Type) bool {
-	if len(params) > maxItems || result > Float {
+	if len(params) > maxItems || result > Coord {
 		return false
 	}
 	for _, t := range params {
@@ -266,6 +303,20 @@ func (vm *VM) Run(ctx context.Context, p *Program, entryName string, budget uint
 		}
 		free++
 		ins := entry.code[pc]
+		if ins.op == OpCall {
+			if fn := &hosts[ins.arg]; fn.Live != nil {
+				if !charge(fn.Gas) {
+					return result, ErrOutOfGas
+				}
+				v := *fn.Live
+				if v.t != fn.Result {
+					return result, fmt.Errorf("%s holds %s, expected %s", p.hosts[ins.arg].name, v.t, fn.Result)
+				}
+				stack = append(stack, v)
+				pc++
+				continue
+			}
+		}
 		if !charge(vm.costs[ins.op]) {
 			return result, ErrOutOfGas
 		}
@@ -295,7 +346,9 @@ func (vm *VM) Run(ctx context.Context, p *Program, entryName string, budget uint
 				pop()
 			}
 		case OpPushFloat:
-			stack = append(stack, Value{Float, int32(ins.arg)})
+			stack = append(stack, Value{t: Float, n: int32(ins.arg)})
+		case OpPushCoord:
+			stack = append(stack, CoordValue(int32(ins.arg), int32(ins.n)))
 		case OpLoadIdx:
 			i := pop().n
 			if i < 0 || int(i) >= ins.n {
@@ -315,7 +368,7 @@ func (vm *VM) Run(ctx context.Context, p *Program, entryName string, budget uint
 			if i < 0 || int(i) >= len(tab.data) {
 				return result, ErrIndexOutOfRange
 			}
-			stack = append(stack, Value{tab.t, tab.data[i]})
+			stack = append(stack, tab.at(int(i)))
 		case OpDense:
 			cost := uint64(vm.weight) * uint64(ins.d.nIn) * uint64(ins.d.nOut)
 			if cost > uint64(budget-result.GasUsed) || !charge(uint32(cost)) {
