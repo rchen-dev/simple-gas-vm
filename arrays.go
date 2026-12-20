@@ -5,6 +5,25 @@ import (
 	"go/token"
 )
 
+// table finds a table that the script or the host declared, and adds a host
+// table to the program when it is first used.
+func (c *compiler) table(name string) (int, bool) {
+	i, ok := c.tables[name]
+	if ok {
+		return i, true
+	}
+	tab, ok := c.vm.tables[name]
+	if !ok {
+		return 0, false
+	}
+	if len(c.program.tables) >= maxItems {
+		c.fail(token.NoPos, "too many tables")
+	}
+	c.tables[name] = len(c.program.tables)
+	c.program.tables = append(c.program.tables, tab)
+	return c.tables[name], true
+}
+
 // index compiles name[i] for a local array or a constant table.
 func (c *compiler) index(n *ast.IndexExpr, depth int) expression {
 	id, ok := n.X.(*ast.Ident)
@@ -19,7 +38,7 @@ func (c *compiler) index(n *ast.IndexExpr, depth int) expression {
 		c.emitArray(OpLoadIdx, b.slot, b.n)
 		return expression{t: b.t}
 	}
-	if i, found := c.tables[id.Name]; found {
+	if i, found := c.table(id.Name); found {
 		c.need(n.Index.Pos(), c.expr(n.Index, depth).t, Int)
 		c.emit(OpTable, i)
 		return expression{t: c.program.tables[i].t}
@@ -45,7 +64,7 @@ func (c *compiler) denseCall(n *ast.CallExpr) {
 	tableID := func(e ast.Expr, want int) int {
 		if id, ok := e.(*ast.Ident); ok {
 			_, shadowed := c.lookup(id.Name)
-			if i, found := c.tables[id.Name]; found && !shadowed && c.program.tables[i].t == Float {
+			if i, found := c.table(id.Name); found && !shadowed && c.program.tables[i].t == Float {
 				if got := len(c.program.tables[i].data); got != want {
 					c.fail(e.Pos(), "table %q has %d elements, dense needs %d", id.Name, got, want)
 				}
@@ -67,13 +86,28 @@ func (c *compiler) denseCall(n *ast.CallExpr) {
 		w: tableID(n.Args[1], in.n*out.n), b: tableID(n.Args[2], out.n)}
 }
 
-// builtin compiles conversions, tanh, len and dense. ok is false for other names.
+// builtin compiles conversions, coord, tanh, len and dense. ok is false for other names.
 func (c *compiler) builtin(n *ast.CallExpr, name string, depth int) (expression, bool) {
 	switch name {
 	case "int", "int32", "float", "float32", "tanh":
 	case "dense":
 		c.denseCall(n)
 		return expression{t: Void}, true
+	case "coord":
+		if len(n.Args) != 2 {
+			c.fail(n.Pos(), "coord takes x and y")
+		}
+		start := c.pc()
+		x := c.expr(n.Args[0], depth)
+		c.need(n.Args[0].Pos(), x.t, Int)
+		y := c.expr(n.Args[1], depth)
+		c.need(n.Args[1].Pos(), y.t, Int)
+		if x.constant.t != Void && y.constant.t != Void {
+			c.entry.code = c.entry.code[:start]
+			return c.literal(CoordValue(x.constant.n, y.constant.n)), true
+		}
+		c.emit(OpCoord, 0)
+		return expression{t: Coord}, true
 	case "len":
 		if len(n.Args) != 1 {
 			c.fail(n.Pos(), "len takes one array or table")
@@ -88,6 +122,9 @@ func (c *compiler) builtin(n *ast.CallExpr, name string, depth int) (expression,
 		if i, found := c.tables[id.Name]; found {
 			return c.literal(IntValue(int32(len(c.program.tables[i].data)))), true
 		}
+		if tab, found := c.vm.tables[id.Name]; found {
+			return c.literal(IntValue(int32(len(tab.data)))), true
+		}
 		c.fail(id.Pos(), "unknown array or table %q", id.Name)
 	default:
 		return expression{}, false
@@ -98,10 +135,8 @@ func (c *compiler) builtin(n *ast.CallExpr, name string, depth int) (expression,
 	start := c.pc()
 	a := c.expr(n.Args[0], depth)
 	var op Opcode
-	var result Type
 	switch name {
 	case "int", "int32":
-		result = Int
 		if a.t == Float {
 			op = OpFloatToInt
 		} else {
@@ -109,7 +144,6 @@ func (c *compiler) builtin(n *ast.CallExpr, name string, depth int) (expression,
 			return a, true
 		}
 	case "float", "float32":
-		result = Float
 		if a.t == Int {
 			op = OpIntToFloat
 		} else {
@@ -118,15 +152,9 @@ func (c *compiler) builtin(n *ast.CallExpr, name string, depth int) (expression,
 		}
 	default:
 		c.need(n.Args[0].Pos(), a.t, Float)
-		op, result = OpTanh, Float
+		op = OpTanh
 	}
-	if a.constant.t != Void {
-		v, _ := evaluate(op, a.constant, a.constant)
-		c.entry.code = c.entry.code[:start]
-		return c.literal(v), true
-	}
-	c.emit(op, 0)
-	return expression{t: result}, true
+	return c.apply(op, start, a), true
 }
 
 // arrayShape validates [N]T or [...]T with elts elements already counted.
@@ -165,13 +193,14 @@ func (c *compiler) arrayDecl(id *ast.Ident, at *ast.ArrayType, elts []ast.Expr) 
 	if !validName(id.Name) {
 		c.fail(id.Pos(), "invalid table name %q", id.Name)
 	}
-	if _, dup := c.tables[id.Name]; dup || len(c.program.tables) >= maxItems {
+	_, dup := c.tables[id.Name]
+	if _, host := c.vm.tables[id.Name]; host || dup || len(c.program.tables) >= maxItems {
 		c.fail(id.Pos(), "duplicate table %q or too many tables", id.Name)
 	}
 	t, n := c.arrayShape(at, len(elts), maxTableLen)
-	tab := table{t: t, data: make([]int32, n)}
+	tab := makeTable(t, n)
 	for i, e := range elts {
-		tab.data[i] = c.tableElement(e, t).n
+		tab.set(i, c.tableElement(e, t))
 	}
 	c.tables[id.Name] = len(c.program.tables)
 	c.program.tables = append(c.program.tables, tab)
@@ -202,6 +231,10 @@ func (c *compiler) tableElement(node ast.Expr, t Type) Value {
 		case *ast.Ident:
 			if t == Bool && !negative && (n.Name == "true" || n.Name == "false") {
 				return BoolValue(n.Name == "true")
+			}
+		case *ast.CallExpr:
+			if id, ok := n.Fun.(*ast.Ident); ok && id.Name == "coord" && t == Coord && !negative && len(n.Args) == 2 {
+				return CoordValue(c.tableElement(n.Args[0], Int).n, c.tableElement(n.Args[1], Int).n)
 			}
 		}
 		c.fail(node.Pos(), "table elements must be %s literals", t)
