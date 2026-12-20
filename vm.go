@@ -113,6 +113,20 @@ type Config struct {
 	// DenseWeightCost is the gas charged per weight by dense, on top of the
 	// cost of OpDense itself. Nil means DefaultDenseWeightCost.
 	DenseWeightCost *uint32
+	// Dense, if set, sees every dense layer right after it runs, and may change
+	// its output. It is meant for tools that train nets: recording what a net
+	// saw, or steering what it chose. Runs that must give the same result for
+	// everyone leave it nil.
+	Dense func(DenseCall)
+}
+
+// DenseCall describes a dense layer that has just run, for Config.Dense.
+type DenseCall struct {
+	// Weights and Biases name the tables of the layer. They are empty for
+	// programs loaded from bytecode, which do not keep names.
+	Weights, Biases string
+	In              []float32 // the input, not to be changed
+	Out             []float32 // the output; changes are written back
 }
 
 // DefaultDenseWeightCost is the gas per weight when Config.DenseWeightCost is nil.
@@ -125,6 +139,7 @@ type VM struct {
 	functions map[string]HostFunc
 	costs     [opcodeCount]uint32
 	weight    uint32 // gas per dense weight
+	dense     func(DenseCall)
 }
 
 func (vm *VM) Caller() any { return vm.caller }
@@ -135,6 +150,7 @@ func New(cfg Config) (*VM, error) {
 		functions: make(map[string]HostFunc, len(cfg.Functions)),
 		tables:    make(map[string]table, len(cfg.Tables)),
 		weight:    DefaultDenseWeightCost,
+		dense:     cfg.Dense,
 	}
 	if cfg.DenseWeightCost != nil {
 		vm.weight = *cfg.DenseWeightCost
@@ -375,6 +391,9 @@ func (vm *VM) Run(ctx context.Context, p *Program, entryName string, budget uint
 				return result, ErrOutOfGas
 			}
 			ins.d.run(locals, p.tables)
+			if vm.dense != nil {
+				p.observe(vm.dense, ins.d, locals)
+			}
 		case OpGasLeft:
 			stack = append(stack, IntValue(int32(budget-result.GasUsed)))
 		case OpCall:

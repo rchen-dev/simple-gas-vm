@@ -21,6 +21,7 @@ func (c *compiler) table(name string) (int, bool) {
 	}
 	c.tables[name] = len(c.program.tables)
 	c.program.tables = append(c.program.tables, tab)
+	c.program.names = append(c.program.names, name)
 	return c.tables[name], true
 }
 
@@ -204,6 +205,7 @@ func (c *compiler) arrayDecl(id *ast.Ident, at *ast.ArrayType, elts []ast.Expr) 
 	}
 	c.tables[id.Name] = len(c.program.tables)
 	c.program.tables = append(c.program.tables, tab)
+	c.program.names = append(c.program.names, id.Name)
 }
 
 func (c *compiler) tableElement(node ast.Expr, t Type) Value {
