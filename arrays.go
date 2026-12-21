@@ -1,6 +1,7 @@
 package gasvm
 
 import (
+	"errors"
 	"go/ast"
 	"go/token"
 )
@@ -208,7 +209,11 @@ func (c *compiler) arrayDecl(id *ast.Ident, at *ast.ArrayType, elts []ast.Expr) 
 	c.program.names = append(c.program.names, id.Name)
 }
 
+// tableElement returns the value of one element of a constant table of type t.
+// A literal in a float table may be written as an int. Everything else has the
+// type that it has in any other expression.
 func (c *compiler) tableElement(node ast.Expr, t Type) Value {
+	whole := node
 	negative := false
 	for {
 		switch n := node.(type) {
@@ -239,6 +244,56 @@ func (c *compiler) tableElement(node ast.Expr, t Type) Value {
 				return CoordValue(c.tableElement(n.Args[0], Int).n, c.tableElement(n.Args[1], Int).n)
 			}
 		}
-		c.fail(node.Pos(), "table elements must be %s literals", t)
+		return c.constantElement(whole, t)
 	}
+}
+
+// constantElement evaluates an element that is not written as a literal, such
+// as a host constant or a constant expression.
+func (c *compiler) constantElement(node ast.Expr, t Type) Value {
+	start := c.pc()
+	ex := c.expr(node, 0)
+	if ex.constant.t == Void {
+		c.notConstant(node, c.entry.code[start:])
+	}
+	c.entry.code = c.entry.code[:start]
+	if ex.t != t {
+		c.fail(node.Pos(), "table elements must be %s, got %s", t, ex.t)
+	}
+	return ex.constant
+}
+
+// notConstant reports why the table element node, which compiled to code, has
+// no value yet.
+func (c *compiler) notConstant(node ast.Expr, code []instruction) {
+	const rule = "table elements must be known when compiling"
+	ast.Inspect(node, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.CallExpr:
+			if id, ok := n.Fun.(*ast.Ident); ok {
+				if id.Name == "len" {
+					return false // the length of a local array is constant
+				}
+				if _, host := c.vm.functions[id.Name]; host || id.Name == "gas_left" {
+					c.fail(n.Pos(), "%s: %s() is only known when the script runs", rule, id.Name)
+				}
+			}
+		case *ast.IndexExpr:
+			c.fail(n.Pos(), "%s: arrays and tables are only read when the script runs", rule)
+		case *ast.Ident:
+			if _, local := c.lookup(n.Name); local {
+				c.fail(n.Pos(), "%s: %q is a local variable", rule, n.Name)
+			}
+		}
+		return true
+	})
+	// Only constants are left, so an operator failed to fold. The first one
+	// that does has its operands right before it.
+	for i := 2; i < len(code); i++ {
+		a, b := code[i-2], code[i-1]
+		if _, err := evaluate(code[i].op, IntValue(int32(a.arg)), IntValue(int32(b.arg))); errors.Is(err, ErrDivisionByZero) || errors.Is(err, ErrNegativeShift) {
+			c.fail(node.Pos(), "%s: %v", rule, err)
+		}
+	}
+	c.fail(node.Pos(), "%s", rule)
 }

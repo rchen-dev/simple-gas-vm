@@ -25,12 +25,17 @@ func (c *compiler) statement(node ast.Stmt) {
 	case *ast.AssignStmt:
 		c.assign(n)
 	case *ast.IncDecStmt:
-		if sel, ok := n.X.(*ast.SelectorExpr); ok {
-			tok := token.ADD_ASSIGN
-			if n.Tok == token.DEC {
-				tok = token.SUB_ASSIGN
-			}
-			c.assignPart(sel, tok, &ast.BasicLit{ValuePos: n.TokPos, Kind: token.INT, Value: "1"})
+		tok := token.ADD_ASSIGN
+		if n.Tok == token.DEC {
+			tok = token.SUB_ASSIGN
+		}
+		one := &ast.BasicLit{ValuePos: n.TokPos, Kind: token.INT, Value: "1"}
+		switch x := n.X.(type) {
+		case *ast.SelectorExpr:
+			c.assignPart(x, tok, one)
+			return
+		case *ast.IndexExpr:
+			c.incDecIndex(&ast.AssignStmt{Lhs: []ast.Expr{x}, TokPos: n.TokPos, Tok: tok, Rhs: []ast.Expr{one}}, x)
 			return
 		}
 		b := c.assignedLocal(n.X)
@@ -204,6 +209,19 @@ func (c *compiler) compoundOp(pos token.Pos, tok token.Token, t Type) Opcode {
 		c.fail(pos, "operator %s is not defined on %s", tok, t)
 	}
 	return op
+}
+
+// incDecIndex compiles name[i]++ and name[i]--, which are name[i] += 1 and
+// name[i] -= 1.
+func (c *compiler) incDecIndex(n *ast.AssignStmt, ix *ast.IndexExpr) {
+	if id, ok := ix.X.(*ast.Ident); ok {
+		// As for a scalar, say that the element is not an int rather than
+		// that the implied 1 has the wrong type.
+		if b, found := c.lookup(id.Name); found && b.array {
+			c.need(n.Pos(), b.t, Int)
+		}
+	}
+	c.assignIndex(n, ix)
 }
 
 // assignIndex compiles name[i] = v and name[i] op= v for local arrays.

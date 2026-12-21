@@ -5,6 +5,7 @@ Gas is charged on the final bytecode. The compiler preserves the order of evalua
 | Implemented optimization | Effect |
 | --- | --- |
 | Fold integer, boolean, comparison, and bitwise constant expressions, including Go-supplied constants | Emit one literal in place of an expression. Keep faulting operations on paths that can execute. |
+| Evaluate the elements of constant tables when compiling | Store their values in the table. A table of named constants encodes like a table of literals. |
 | Simplify constant boolean operands and constant guards | Drop unreachable right-hand expressions and branches. Keep the left-side evaluation in `x && true` and `x \|\| false`. |
 | Use short-circuit branches, invert direct negated guards, and jump directly on matching switch cases | Skip unnecessary calls and avoid materializing extra booleans or branch instructions. |
 | Resolve forward jump chains, remove jumps to the next instruction, and omit unreachable code | Reduce dispatches and bytecode length in decision trees and switches. |
