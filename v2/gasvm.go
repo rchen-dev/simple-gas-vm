@@ -1,0 +1,194 @@
+// Package gasvm runs scripts written in Go under a gas and memory limit that
+// gives the same result on every machine.
+//
+// This is version 2, under development. Its API is provisional: see plan.md.
+package gasvm
+
+import (
+	"errors"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"go/types"
+	"strconv"
+	"strings"
+)
+
+var (
+	ErrOutOfGas        = errors.New("out of gas")
+	ErrOutOfMemory     = errors.New("out of memory")
+	ErrCallDepth       = errors.New("too many nested calls")
+	ErrIndexOutOfRange = errors.New("index out of range")
+	ErrDivisionByZero  = errors.New("division by zero")
+	ErrNegativeShift   = errors.New("negative shift count")
+	ErrNilPointer      = errors.New("nil pointer")
+)
+
+// CompileError is a problem in a script's source.
+type CompileError struct {
+	Pos     token.Position
+	Message string
+}
+
+func (e CompileError) Error() string { return fmt.Sprintf("%s: %s", e.Pos, e.Message) }
+
+// RunError says where a run failed. Unwrap gives the reason.
+type RunError struct {
+	Func string
+	Line int
+	Err  error
+}
+
+func (e *RunError) Error() string { return fmt.Sprintf("%s, line %d: %v", e.Func, e.Line, e.Err) }
+func (e *RunError) Unwrap() error { return e.Err }
+
+// HostFunc implements a function of a host package.
+type HostFunc func(c *Call) error
+
+// Package is a package that the host offers to scripts. Source is Go source
+// that declares its constants, types and functions. Function bodies are
+// ignored. A line "//gas:20" in the comment of a function sets its price,
+// which is 1 otherwise.
+type Package struct {
+	Path   string
+	Source string
+	Funcs  map[string]HostFunc
+}
+
+// Env is what scripts are compiled against. It is safe for concurrent use.
+type Env struct {
+	files *token.FileSet
+	pkgs  map[string]*types.Package
+	hosts map[types.Object]int
+	funcs []hostEntry
+}
+
+type hostEntry struct {
+	name string
+	gas  int64
+	run  HostFunc
+	op   op // for functions that are instructions
+	arg  int32
+}
+
+// builtins are the packages that every script may import.
+var builtins = []struct {
+	path, source string
+	ops          map[string]hostEntry
+}{
+	{"gas", "package gas\nfunc Left() int", map[string]hostEntry{"Left": {op: opGasLeft}}},
+	{"math", "package math\nfunc Tanh(x float64) float64\nfunc Sqrt(x float64) float64\nfunc Abs(x float64) float64", map[string]hostEntry{
+		"Tanh": {op: opMath, arg: mathTanh}, "Sqrt": {op: opMath, arg: mathSqrt}, "Abs": {op: opMath, arg: mathAbs}}},
+	{"nn", "package nn\nfunc Dense(out, w, b, in []float32)", map[string]hostEntry{"Dense": {op: opDense}}},
+}
+
+// sizes makes int 64 bits wide whatever machine compiles the script.
+var sizes = types.SizesFor("gc", "amd64")
+
+const goVersion = "go1.24"
+
+// New prepares an environment. It fails if a declared function has no
+// implementation, or the other way round.
+func New(packages ...Package) (*Env, error) {
+	e := &Env{files: token.NewFileSet(), pkgs: map[string]*types.Package{}, hosts: map[types.Object]int{}}
+	for _, b := range builtins {
+		if err := e.add(b.path, b.source, nil, b.ops); err != nil {
+			return nil, err
+		}
+	}
+	for _, p := range packages {
+		if err := e.add(p.Path, p.Source, p.Funcs, nil); err != nil {
+			return nil, err
+		}
+	}
+	return e, nil
+}
+
+func (e *Env) add(path, source string, funcs map[string]HostFunc, ops map[string]hostEntry) error {
+	if e.pkgs[path] != nil {
+		return fmt.Errorf("duplicate package %q", path)
+	}
+	file, err := parser.ParseFile(e.files, path, source, parser.ParseComments|parser.SkipObjectResolution)
+	if err != nil {
+		return err
+	}
+	conf := types.Config{IgnoreFuncBodies: true, Importer: e, Sizes: sizes, GoVersion: goVersion}
+	pkg, err := conf.Check(path, e.files, []*ast.File{file}, nil)
+	if err != nil {
+		return err
+	}
+	found := 0
+	for _, decl := range file.Decls {
+		pos := e.files.Position(decl.Pos())
+		if g, ok := decl.(*ast.GenDecl); ok && g.Tok == token.VAR {
+			return CompileError{pos, "host packages cannot declare variables yet"}
+		}
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok {
+			continue
+		}
+		if fn.Recv != nil || fn.Type.TypeParams != nil {
+			return CompileError{pos, "host packages cannot declare methods or generic functions yet"}
+		}
+		name := fn.Name.Name
+		entry, ok := ops[name]
+		if !ok {
+			entry.run = funcs[name]
+			if entry.run == nil {
+				return CompileError{pos, fmt.Sprintf("function %s.%s has no implementation", path, name)}
+			}
+			found++
+		}
+		entry.name = path + "." + name
+		if entry.gas, err = price(fn.Doc); err != nil {
+			return CompileError{pos, err.Error()}
+		}
+		obj := pkg.Scope().Lookup(name)
+		var results layout
+		l, err := layoutOf(obj.Type().(*types.Signature).Params())
+		if err == nil {
+			results, err = layoutOf(obj.Type().(*types.Signature).Results())
+		}
+		if err == nil && !ok && l.p+results.p > 0 {
+			err = errors.New("host functions cannot take or return slices and pointers yet")
+		}
+		if err != nil {
+			return CompileError{pos, err.Error()}
+		}
+		e.hosts[obj] = len(e.funcs)
+		e.funcs = append(e.funcs, entry)
+	}
+	if found != len(funcs) {
+		for name := range funcs {
+			if _, ok := pkg.Scope().Lookup(name).(*types.Func); !ok {
+				return fmt.Errorf("package %q does not declare function %s", path, name)
+			}
+		}
+	}
+	e.pkgs[path] = pkg
+	return nil
+}
+
+func price(doc *ast.CommentGroup) (int64, error) {
+	if doc != nil {
+		for _, c := range doc.List {
+			if s, ok := strings.CutPrefix(c.Text, "//gas:"); ok {
+				n, err := strconv.ParseUint(strings.TrimSpace(s), 10, 31)
+				if err != nil {
+					return 0, fmt.Errorf("invalid price %q", s)
+				}
+				return int64(n), nil
+			}
+		}
+	}
+	return 1, nil
+}
+
+// Import implements types.Importer.
+func (e *Env) Import(path string) (*types.Package, error) {
+	if p := e.pkgs[path]; p != nil {
+		return p, nil
+	}
+	return nil, fmt.Errorf("package %q is not available in scripts", path)
+}

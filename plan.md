@@ -1,0 +1,363 @@
+# Gas VM v2: scripts are Go
+
+**Status:** phase 1 is done and passed its check. See [Phase 1 results](#phase-1-results). Work on v2 happens on `main`, in `v2/`. The `1.x` branch keeps v1 for fixes and any 1.5 release.
+
+Numbers marked † come from throwaway experiments on 2026-12-25 (Go 1.24.0, `x/tools` v0.31.0, a busy Ryzen 7 7700X). Use them for scale, not as benchmarks.
+
+## Goal
+
+A script is an ordinary Go file. Go's own parser and type checker decide what it means. We run it with a gas and memory limit that gives the same result on any machine.
+
+Success means:
+
+1. The language fits on one page, because we document only what is **missing** from Go.
+2. A game adds scripting with one API file and one Go type.
+3. The same script does the same work at least as fast as in v1.
+
+**Not goals:** running arbitrary Go modules, the full standard library, matching v1's gas numbers, or running v1 scripts unchanged.
+
+## How it works
+
+```text
+script.go ─ go/parser ─ go/types ─ our checks ─ go/ssa ─ our bytecode ─ metered loop
+            syntax      types      limits and    about 40   compact,      gas, memory,
+                                   exclusions    simple     can be saved  call depth
+                                                 operations
+```
+
+We own the last two steps and the checks. Go's libraries own the rest.
+
+## Scope
+
+**In** ships in 2.0. **Later** can be added without breaking scripts. **Out** is not planned.
+
+The rule: if Go's libraries give us a feature for free, keep it. Each exclusion costs a line of documentation, so it needs a reason.
+
+### Types
+
+| Feature | 2.0 | Notes |
+| --- | --- | --- |
+| `bool`, all sized ints, `int`, `uint`, `byte`, `rune` | In | `int` is 64-bit, as in normal Go. It was 32-bit in v1. |
+| `float32`, `float64` | In | |
+| `string` | In | Building and comparing strings costs gas by length. |
+| Structs, embedding, methods, named types | In | Replaces `coord` and parallel arrays. |
+| Arrays, slices, `append`, `copy` | In | Replaces fixed-size local arrays. |
+| Maps | In | Iterate in insertion order, so runs repeat exactly. |
+| Pointers | In | No pointer arithmetic. |
+| `const`, `iota`, package variables | In | Package variables last between runs and replace `mem`/`set_mem`. |
+| Interfaces, `any`, `error`, type switches | Later | Needs dynamic types and method lookup at run time. Named types and `switch` cover most bots. |
+| Channels, complex numbers, `uintptr` | Out | |
+
+### Decisions and loops
+
+| Feature | 2.0 | Notes |
+| --- | --- | --- |
+| `if` with an init statement | In | |
+| `for`: three-clause, condition, endless | In | Endless loops are legal. Gas stops them. |
+| `for range` over ints, slices, arrays, strings, maps | In | |
+| `for range` over functions | Later | Uses hidden closures, so its cost is hard to explain. |
+| Labels, `break`, `continue`, `goto` | In | Free: `go/ssa` turns them into jumps. |
+| `switch`, in every form except type switches | In | See below. |
+
+**A useful `switch`.** All of these work: several values per case, no tag, an init statement, `fallthrough`, and cases on strings, structs and named constants.
+
+```go
+switch s := game.State(); {
+case s == Fleeing, hp < 20:
+	retreat()
+case s == Idle && len(game.Enemies()) > 0:
+	attack()
+default:
+	patrol()
+}
+```
+
+`go/ssa` turns every `switch` into a chain of comparisons†, so case 30 would cost 30 times as much as case 1. That punishes readable code. The compiler will therefore detect a switch on constant ints or strings and emit one `Switch` instruction:
+
+- **Fixed price**, whichever case matches.
+- **All other switches** test their cases in order, and each test costs gas.
+- `x/tools` has a detector, `ssautil.Switches`. Its package pulls in `go/packages`, so we write our own small version.
+
+### Functions and lambdas
+
+| Feature | 2.0 | Notes |
+| --- | --- | --- |
+| Functions, multiple results, variadics, recursion | In | Call depth is limited, and each call's frame counts as memory. |
+| Methods and method values | In | |
+| **Lambdas and closures** | **In** | See below. |
+| `panic("message")` | In | Ends the run and reports the message and line. |
+| `defer`, `recover` | Out | Little use in a bot, and scripts must never catch "out of gas". |
+| `go`, `select` | Out | Not deterministic. |
+
+**Why lambdas are in.** `go/ssa` already turns a lambda into a normal function plus a list of captured variables. We need one instruction to create it and one kind of call. Without lambdas, there is no good way to sort units by distance. Two rules keep it simple:
+
+- A captured variable that changes moves to the heap, so it costs a little memory.
+- Scripts can't pass functions to the game. The game never has to call back into a running script.
+
+### Generics
+
+**Decision: scripts can call generic functions but not declare them.**
+
+- **Declaring them is a security problem.** `go/ssa` makes one copy per combination of types. An 841-byte script became 131,122 functions and took 5.7 s to compile†. We would need limits inside a library we don't control.
+- **Calling ours is safe.** `slices.Contains(ids, 7)` and `slices.SortFunc(...)` work, because we wrote the generic code and it can't multiply.
+- **Little is lost.** `min` and `max` are built in, and bots rarely need their own generic code.
+
+The check is a few lines: reject type parameters on any script function or type. Allowing them later would break nothing.
+
+### Packages
+
+| Package | 2.0 |
+| --- | --- |
+| `math` | Common functions, computed identically on every CPU |
+| `slices` | `Sort`, `SortFunc`, `Contains`, `Index`, `IndexFunc`, `Reverse`, `Min`, `Max` |
+| `strings` | `Contains`, `HasPrefix`, `HasSuffix`, `Index`, `Split`, `Join`, `Repeat` |
+| `strconv` | `Itoa`. `Atoi` returns an `error`, so it waits for interfaces. |
+| `gas` | `Left()`, `Log(string)` |
+| `nn` | `Dense`, as in v1, with the same training hook |
+| The game's own package | Whatever the game offers |
+
+We write `slices` and `strings` in the script language itself, so they are metered like any other code. Random numbers come from the game, which owns the seed.
+
+## Gas and memory
+
+One fixed price list for all games, so it is documented once. Games price only their own functions.
+
+| Work | Price |
+| --- | --- |
+| Arithmetic, comparison, load, store, jump | 1 |
+| Constants and moving values between variables | 0 |
+| Script function call | Small fixed price, set by benchmark |
+| Constant `switch` | Small fixed price |
+| Allocating, zeroing, copying, `append`, string work | Base price plus size |
+| Map operations | Base price plus key size |
+| Game function | Set by the game |
+
+- **Size always counts.** In the first experiment, `make([]int32, 1000)` cost almost nothing, because `go/ssa` rewrites it as a different instruction†. Every instruction that can touch many bytes needs a test for this.
+- **Memory per run:** a cap on the total allocated, not on what is live. It is simple and exact, and doesn't depend on Go's garbage collector.
+- **Memory between runs:** a separate cap on what package variables can reach, measured after each run.
+- **A failed run rolls back** package variables, so a script never wakes up with half-written state. A game can choose to keep them instead. Exceeding the cap between runs always rolls back. Orders already given belong to the game, as in v1.
+- **Floats:** never fuse multiply and add. Define out-of-range float-to-int conversion as v1 does: saturate, and NaN becomes 0.
+
+## Documentation
+
+**Document the difference, not the language.** Readers, human or AI, already know Go. They need four things: the promise, what is missing, what behaves differently, and the game's API.
+
+### The whole language page
+
+This is the draft. It should stay under 60 lines.
+
+> **Scripts are Go.** If it compiles in Go and isn't listed here, it works here.
+>
+> ```go
+> package bot
+>
+> import (
+> 	"slices"
+>
+> 	"game"
+> )
+>
+> var visits = map[int]int{} // kept between runs
+>
+> func Decide() {
+> 	units := game.Enemies()
+> 	if len(units) == 0 {
+> 		return
+> 	}
+> 	slices.SortFunc(units, func(a, b game.Unit) int { return a.HP - b.HP })
+> 	target := units[0]
+> 	visits[target.ID]++
+> 	switch {
+> 	case target.HP < 20, visits[target.ID] > 5:
+> 		game.Attack(target.ID)
+> 	default:
+> 		game.Wait()
+> 	}
+> }
+> ```
+>
+> **Not available**
+>
+> | Missing | Use instead |
+> | --- | --- |
+> | `go`, `select`, channels | Nothing. A script is one thread. |
+> | `defer`, `recover` | Plain code. An error ends the run. |
+> | Interfaces, `any`, `error`, type switches | Named types and `switch` |
+> | Declaring generic functions or types | Calling generic functions is fine |
+> | `range` over a function | `range` over a slice |
+> | Complex numbers, `uintptr` | |
+> | Other packages | `math`, `slices`, `strings`, `strconv`, `gas`, `nn` (parts of each) |
+>
+> **Different from normal Go**
+>
+> - Maps iterate in insertion order.
+> - Package variables last between runs. If a run fails, their changes are undone.
+> - Going over the gas, memory or call depth limit ends the run.
+>
+> **Cost:** about 1 gas per simple operation. Anything that copies or allocates costs more the bigger it is. `gas.Left()` tells you what remains.
+
+### Keeping it true
+
+One table in Go code lists every feature: its name, its status, a short example and the "use instead" text. Four things come from it:
+
+1. The compile check that rejects the feature.
+2. The error message, such as `bot.go:12: defer is not available in scripts; use plain code`.
+3. The "Not available" table above.
+4. A test per row. Allowed examples must run, and excluded ones must fail with that message.
+
+A second test goes through every Go keyword, built-in function, syntax node and SSA instruction. It fails if any has no row, so a new Go version can't add a feature unnoticed.
+
+### The game's reference
+
+The API file (below) is Go source with comments, so it is the reference. `gasvm doc` prints it as Markdown with prices, because `go doc` hides the `//gas:` lines†.
+
+Script authors also get autocomplete and error checking in any Go editor, once `gasvm init` has written a small `go.mod` that points `game` at the API file.
+
+## Integration
+
+### What a game writes
+
+**1. One API file**, a normal Go package that both sides share:
+
+```go
+// Package game is what a bot can see and do.
+package game
+
+type Unit struct{ ID, HP int }
+
+// Enemies lists the enemies in sight.
+//
+//gas:20
+func Enemies() []Unit { panic("host") }
+
+// Attack orders an attack. It reports whether the order was accepted.
+//
+//gas:5
+func Attack(id int) bool { panic("host") }
+```
+
+The bodies are never run. They are there because `go build` rejects functions without one†.
+
+**2. One type** whose methods have the same names:
+
+```go
+type Bot struct{ world *World }
+
+func (b *Bot) Enemies() []game.Unit { return b.world.EnemiesOf(b) }
+func (b *Bot) Attack(id int) bool   { return b.world.Attack(b, id) }
+```
+
+**3. The setup:**
+
+```go
+//go:embed game/game.go
+var api string
+
+env, err := gasvm.NewEnv[*Bot](api, gasvm.Entry[func()]("Decide"))
+prog, err := env.Compile("bot.go", source)
+inst, err := prog.New(&Bot{world: w}, gasvm.Limits{Gas: 300_000, Memory: 1 << 20, State: 64 << 10})
+res, err := inst.Run(ctx, "Decide")
+```
+
+`NewEnv` compares the file with the methods. A missing method or wrong type is an error at startup, not in the middle of a match.
+
+### Friction, and what we do about it
+
+| Friction | Answer |
+| --- | --- |
+| Writing each signature twice, in the file and as a method | Accepted. In return, one file gives types, docs, prices and editor support. |
+| Finding methods by name uses reflection, about 240 ns per call† | Too slow as the default: a whole host call takes 15 ns now, and 73 ns in v1. Phase 4 must use typed adapters such as `gasvm.F1((*Bot).HP)`, about 4 ns†, or generate them, and keep reflection for rare calls. |
+| Prices that depend on arguments | The method takes a `*gasvm.Call` first and calls `c.Charge(n)` before acting. This replaces `Quote`. |
+| Constants that differ per match, as in rts-agent | The API file is just a string, so generate it per match. |
+| Passing data across | Numbers, strings, arrays, slices and structs of them are copied and charged by size. Maps, pointers and functions can't cross. |
+| Replays | Save the bytecode, not the source. It records its format and compiler version. |
+| Running many bots | A program is shared. An instance belongs to one bot and one goroutine. |
+| New dependency | `golang.org/x/tools`, where v1 had none. A test program using it was 3.6 MB larger than "hello world"†. No Go toolchain is needed at run time. |
+
+### Moving from v1
+
+v2 lives in `v2/` with its own `go.mod`, as `github.com/rchen-dev/simple-gas-vm/v2`. The nine sibling projects that use v1 don't change until they choose to. v1 gets fixes, and features only if a game needs them before v2 is ready. That happens on the `1.x` branch.
+
+| v1 | v2 |
+| --- | --- |
+| Top-level script, `entry f()` | `func Decide()`, `func F()` |
+| `coord` | A struct in the API file |
+| `Config.Constants`, `Config.Tables` | `const` and `var` in the API file. Scripts can't assign to these. |
+| `mem(i)`, `set_mem(i, v)` | Package variables |
+| `HostFunc.Quote` | `c.Charge(n)` |
+| `HostFunc.Live` | A cheap function with a typed adapter |
+| `dense(out, w, b, in)` | `nn.Dense(out, w, b, in)` |
+| `gas_left()` | `gas.Left()` |
+
+Scripts must be ported by hand, and every gas budget must be retuned.
+
+## Downsides
+
+| Downside | How bad | Plan |
+| --- | --- | --- |
+| **"It's Go" sets high expectations.** People will try `fmt.Println` and `error`. | Medium | Error messages that name the replacement. Reconsider interfaces after the first port. |
+| **Compiling is slower**, about 6 to 8 times: 2 ms for 4 KB, where v1 takes 0.3 ms. | Low | Compile once and save the bytecode. |
+| **Gas depends on `x/tools`.** If a game or another dependency upgrades it, prices can shift. | High | Tests with exact gas for a set of scripts. Replays use saved bytecode. If it still hurts, copy `go/ssa` into the repo: about 17,000 lines, BSD licence. |
+| **Compiling can be attacked.** Go's libraries assume friendly input. 14 nested structs kept Go's size function busy for 2 s, and 16 for 19 s†. Go's type checker has the same weakness, so checking sizes afterwards is too late. Doubling a string constant doubles memory with each line. | High for public servers | Nested types are fixed: a check of the syntax tree runs before the type checker. String constants are open until phase 3. Fuzzing. Public servers should still compile in a separate process with a timeout. |
+| **Large weight tables are slow.** 100,000 floats became 200,008 instructions and took 0.5 s and 187 MB to compile†. | High for neural nets | Pull constant tables out before `go/ssa` sees them and store them as data, as v1 does. |
+| **Gas is harder to predict.** Prices follow `go/ssa` output, not source lines. | Medium | A `gasvm run -gas` command that shows gas per line. |
+| **More code to own**: maps, strings, closures, copying and rollback, where v1 has about 2,700 lines without tests. | Medium | Keep the exclusion list firm. Run the same scripts in real Go and compare the results. |
+
+## Phases
+
+Each phase ends with a check. If one fails, stop and rethink.
+
+**1. Prove the speed. Done.** Numbers, structs, arrays, slices, functions, `if`, `for` and basic gas. Choose how values are stored.
+*Check:* the v1 arithmetic, host-call and dense benchmarks from rts-agent, rewritten in Go, take no longer than v1 on the same machine. If they do and can't be fixed, compare against WebAssembly before going on.
+
+**2. Finish the language.** Strings, maps, pointers, methods, lambdas, constant `switch`, constant tables, packages and the feature table.
+*Check:* every row of the feature table has a passing test. A set of scripts gives the same results as real Go, apart from the listed differences.
+
+**3. Make it safe.** Memory caps, rollback, call depth, compile limits, saved bytecode with a verifier, and fuzzing.
+*Check:* none of the attacks above gets past the limits, and fuzzing finds no crash or hang.
+
+**4. Make it easy.** API file loading, method matching, typed adapters, `gasvm init`, `doc` and `run`, and the language page.
+*Check:* the v1 example takes no more host code than before, and the language page stays under 60 lines.
+
+**5. Port rts-agent.** It has benchmarks, neural nets and the most workarounds.
+*Check:* scripts are shorter, matches are no slower, and an AI agent given only the language page and game reference writes a working bot. Then release 2.0 and decide on the other games.
+
+## Phase 1 results
+
+Measured on 2026-12-25 with `go test -bench .` in `v2/bench`, which runs the same work in both versions. Medians of five runs on a Ryzen 7 7700X that was also doing other things.
+
+| Benchmark | v1 | v2 | |
+| --- | --- | --- | --- |
+| Arithmetic, 1,000 rounds | 95.7 µs | 13.4 µs | 7.1 times faster |
+| 1,000 host calls | 72.9 µs | 15.3 µs | 4.8 times faster |
+| 64-64-32 neural net | 23.7 µs | 14.4 µs | 1.6 times faster |
+| Weakest of 64 units | 16.2 µs | 5.3 µs | 3.1 times faster |
+| Empty run | 52 ns | 60 ns | 15% slower |
+| Compile 4 KB | 0.39 ms | 2.3 ms | 5.9 times slower |
+
+The host calls use v2's low-level interface. See [friction](#friction-and-what-we-do-about-it) for what a friendlier one may cost.
+
+**How values are stored.** A frame has two banks: 64-bit numbers, and references. Every type is a fixed count of slots in each, so structs need no boxes and arithmetic never touches Go's garbage collector. Variables whose address does not escape live in the frame.
+
+**What makes it fast.** Operands are 16-bit slots in a fixed window, so Go needs no bounds checks and bytecode can't reach outside it. A small loop runs simple instructions. Everything else, and every error, goes to a second loop.
+
+**Gas is counted on `go/ssa` operations, not on bytecode.** Improving our code generator therefore doesn't change prices. Gas is charged for a stretch of code at a time, up to the next call or branch. A run that can't afford a stretch stops before it.
+
+**How it is tested.** Twenty functions and 400 random programs give the same results as real Go. Another 9,600 random programs were run once. `TestPrices` pins exact gas.
+
+**Known gaps**
+
+- Two-dimensional arrays are slow, about 90 ns per element for a read, a write and a sum.
+- Host functions can't take slices or pointers yet, and API files can't declare variables or methods.
+- Strings, maps, lambdas, constant `switch` and constant tables are phase 2, as planned.
+
+## Decisions to confirm
+
+The plan assumes the first option in each row.
+
+| Question | Assumed | Alternative |
+| --- | --- | --- |
+| Interfaces in 2.0? | No, later | Yes. Closer to "just Go", but a larger Phase 2. |
+| Failed run | Undo package variables | Keep them. Better for scripts that think until the gas runs out. |
+| `int` size | 64-bit, like Go | 32-bit, like v1. Would be one more difference to document. |
+| Gas prices | One fixed list | Configurable per game, as in v1. Each game must then document its own. |
