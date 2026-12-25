@@ -157,7 +157,8 @@ func languagePage(t *testing.T) string {
 ## Different from normal Go
 
 - Maps iterate in the order in which keys were added.
-- Package variables last between runs.
+- Package variables last between runs. If a run fails, their changes are undone.
+- The game limits how much they may hold.
 - ` + "`panic`" + ` takes a string.
 - Converting a float that does not fit an integer gives the nearest one that does, and 0 for NaN.
 - ` + "`slices.SortFunc`" + ` keeps the order of equal elements.

@@ -31,6 +31,7 @@ func compileFile(t testing.TB, path string) *Program {
 	if err != nil {
 		t.Fatal(err)
 	}
+	reload(t, env, program)
 	return program
 }
 
@@ -57,6 +58,14 @@ func TestGoldenLanguage(t *testing.T) {
 func compareWithGo(t *testing.T, path string, functions map[string]any) {
 	program := compileFile(t, path)
 	in, err := program.NewInstance(nil, roomy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := reload(t, env, program).NewInstance(nil, roomy)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,6 +96,9 @@ func compareWithGo(t *testing.T, path string, functions map[string]any) {
 				}
 				if fmt.Sprint(got.Values[0]) != fmt.Sprint(want) {
 					t.Fatalf("%v: got %.500v, Go gives %.500v", x, got.Values[0], want)
+				}
+				if again, err := loaded.Run(context.Background(), name, x[0], x[1]); err != nil || fmt.Sprint(again) != fmt.Sprint(got) {
+					t.Fatalf("%v: got %.500v, %v after loading, not %.500v", x, again, err, got)
 				}
 			}
 		})
@@ -246,7 +258,11 @@ func TestRandomPrograms(t *testing.T) {
 	}
 	want := strings.Fields(string(output))
 
-	in, err := compileFile(t, filepath.Join(dir, "script.go")).NewInstance(nil, roomy)
+	env, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	in, err := reload(t, env, compileFile(t, filepath.Join(dir, "script.go"))).NewInstance(nil, roomy)
 	if err != nil {
 		t.Fatal(err)
 	}

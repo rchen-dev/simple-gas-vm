@@ -1,6 +1,6 @@
 # Gas VM v2: scripts are Go
 
-**Status:** phases 1 and 2 are done and passed their checks. See [Phase 1 results](#phase-1-results) and [Phase 2 results](#phase-2-results). Phase 3 is next. Work on v2 happens on `main`, in `v2/`. The `1.x` branch keeps v1 for fixes and any 1.5 release.
+**Status:** phases 1 to 3 are done and passed their checks. See the results of [phase 1](#phase-1-results), [phase 2](#phase-2-results) and [phase 3](#phase-3-results). Phase 4 is next. Work on v2 happens on `main`, in `v2/`. The `1.x` branch keeps v1 for fixes and any 1.5 release.
 
 Numbers marked † come from throwaway experiments on 2026-12-25 (Go 1.24.0, `x/tools` v0.31.0, a busy Ryzen 7 7700X). Use them for scale, not as benchmarks.
 
@@ -270,7 +270,7 @@ res, err := inst.Run(ctx, "Decide")
 | Prices that depend on arguments | The method takes a `*gasvm.Call` first and calls `c.Charge(n)` before acting. This replaces `Quote`. |
 | Constants that differ per match, as in rts-agent | The API file is just a string, so generate it per match. |
 | Passing data across | Numbers, strings, arrays, slices and structs of them are copied and charged by size. Maps, pointers and functions can't cross. |
-| Replays | Save the bytecode, not the source. It records its format and compiler version. |
+| Replays | Save the bytecode, not the source. `Save` and `Load` do this since phase 3. Saved programs keep their prices, even if the game changes its own. |
 | Running many bots | A program is shared. An instance belongs to one bot and one goroutine. |
 | New dependency | `golang.org/x/tools`, where v1 had none. A test program using it was 3.6 MB larger than "hello world"†. No Go toolchain is needed at run time. |
 
@@ -298,7 +298,7 @@ Scripts must be ported by hand, and every gas budget must be retuned.
 | **"It's Go" sets high expectations.** People will try `fmt.Println` and `error`. | Medium | Error messages that name the replacement. Reconsider interfaces after the first port. |
 | **Compiling is slower**, about 6 to 9 times: 2 ms for 4 KB, where v1 takes 0.3 ms. | Low | Compile once and save the bytecode. |
 | **Gas depends on `x/tools`.** If a game or another dependency upgrades it, prices can shift. | High | Tests with exact gas for a set of scripts. Replays use saved bytecode. If it still hurts, copy `go/ssa` into the repo: about 17,000 lines, BSD licence. |
-| **Compiling can be attacked.** Go's libraries assume friendly input. 14 nested structs kept Go's size function busy for 2 s, and 16 for 19 s†. Go's type checker has the same weakness, so checking sizes afterwards is too late. Doubling a string constant doubles memory with each line. | High for public servers | Nested types are fixed: a check of the syntax tree runs before the type checker. String constants are open until phase 3. Fuzzing. Public servers should still compile in a separate process with a timeout. |
+| **Compiling can be attacked.** Go's libraries assume friendly input. 14 nested structs kept Go's size function busy for 2 s, and 16 for 19 s†. Go's type checker has the same weakness, so checking sizes afterwards is too late. Doubling a string constant doubles memory with each line. | High for public servers | Fixed in phase 3 for every attack we know: a check of the syntax tree runs before the type checker, and the compiler has budgets for its own work. Unknown ones may remain, so public servers should still compile in a separate process with a timeout. |
 | **Large weight tables compile slowly.** 100,000 floats take 0.23 s and 139 MB, down from 0.5 s and 187 MB†. | Medium for neural nets | Constant tables are now stored as data. The rest is Go's parser and type checker. Compile once and save the bytecode. |
 | **Gas is harder to predict.** Prices follow `go/ssa` output, not source lines. | Medium | A `gasvm run -gas` command that shows gas per line. |
 | **More code to own**: maps, strings, closures, copying and rollback, where v1 has about 2,700 lines without tests. | Medium | Keep the exclusion list firm. Run the same scripts in real Go and compare the results. |
@@ -313,7 +313,7 @@ Each phase ends with a check. If one fails, stop and rethink.
 **2. Finish the language. Done.** Strings, maps, pointers, methods, lambdas, constant `switch`, constant tables, packages and the feature table.
 *Check:* every row of the feature table has a passing test. A set of scripts gives the same results as real Go, apart from the listed differences.
 
-**3. Make it safe.** Memory caps, rollback, call depth, compile limits, saved bytecode with a verifier, and fuzzing.
+**3. Make it safe. Done.** Memory caps, rollback, call depth, compile limits, saved bytecode with a verifier, and fuzzing.
 *Check:* none of the attacks above gets past the limits, and fuzzing finds no crash or hang.
 
 **4. Make it easy.** API file loading, method matching, typed adapters, `gasvm init`, `doc` and `run`, and the language page.
@@ -389,10 +389,60 @@ Same machine and benchmarks as phase 1. Compare the columns only within a row, b
 
 **Known gaps**
 
-- Joining a constant string to itself, line after line, still uses unlimited memory in the compiler. Phase 3.
-- A failed run keeps its changes to package variables. Phase 3.
 - The language page has 73 lines, and the target for phase 4 is under 60. The example gets shorter once games can return slices.
 - A large table still takes 1.4 KB per element while compiling, mostly in Go's parser and type checker.
+
+## Phase 3 results
+
+| Protection | How it works |
+| --- | --- |
+| Memory per run | `Limits.Memory` caps everything a run allocates. |
+| Memory between runs | `Limits.State` caps what package variables can reach after a run. 0 means the same as `Memory`. |
+| Failed runs | Changes to package variables are undone. `Limits.KeepFailed` keeps them, unless `State` is exceeded. |
+| Call depth | A fixed stack size, besides the memory that each call costs. |
+| Bugs in the VM | A run that hits one is undone and returns `ErrInternal`. A panic in a game function is undone too, but still reaches the game. |
+| Compiling | Limits on source size, nesting, constant text, branches and variables per function, and total code. |
+| Saved programs | `Program.Save` and `Env.Load`. Loading checks every instruction, and that every loop and call costs gas. |
+
+**Attacks**
+
+- **Compiling:** before, three attacks used more than 3 GB and one ran for more than 20 s. Now every attack we wrote, including those that stay just under the limits, ends within 0.8 s and 400 MB.
+- **Running:** the most expensive scripts we found cost 21 ns of real time per gas, so 300,000 gas is at most about 6 ms. Two needed fixes: `nn.Dense` with no inputs (26,000 ns per gas) and functions with thousands of constants (270 ns).
+
+**Fuzzing**
+
+| What | Amount | Result |
+| --- | --- | --- |
+| Random changes to source | 10 million | Nothing found |
+| Swapping parts between scripts | 850,000 that compile and run | Nothing found |
+| Random changes to saved files | 14 million, after the fix | One bug: `Load` returned neither a program nor an error |
+| Random changes to instructions | 260,000 that pass the checks and run | One bug: a crash while reading results |
+
+Both bugs are fixed. Short versions of the swapping and instruction tests, and all attacks, run with `go test`. To fuzz for longer, use `go test -fuzz FuzzCompile` or `-fuzz FuzzLoad`.
+
+**Rollback** is tested with random changes to every kind of variable, stopped at random points. Each part of the undo code was removed once, and the test noticed every time.
+
+**Speed**
+
+Same benchmarks as before. The undo log has little effect.
+
+| Benchmark | v1 | v2 | |
+| --- | --- | --- | --- |
+| Arithmetic, 1,000 rounds | 93.9 µs | 13.7 µs | 6.9 times faster |
+| 1,000 host calls | 73.2 µs | 14.4 µs | 5.1 times faster |
+| 64-64-32 neural net | 17.5 µs | 8.0 µs | 2.2 times faster |
+| Weakest of 64 units | 11.4 µs | 4.4 µs | 2.6 times faster |
+| Empty run | 49 ns | 66 ns | 35% slower |
+| Compile 4 KB | 0.24 ms | 2.1 ms | 8.8 times slower |
+
+Loading a saved program is about 50 times faster than compiling it: 0.14 ms instead of 6.9 ms for a 9 KB script.
+
+**Known gaps**
+
+- **Load only what `Save` made.** `Load` stops crashes and hangs, but a forged file can lie about prices. Players must submit source.
+- Compiling can still use a few hundred MB for a hostile script. Go has no way to cap that from inside, so a public server should compile in a separate process.
+- Limits don't cover the time that a game's own functions take.
+- Writing to a two-dimensional array became about 10% slower.
 
 ## Decisions to confirm
 

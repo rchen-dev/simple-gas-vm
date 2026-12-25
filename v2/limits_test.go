@@ -22,7 +22,7 @@ func instance(t *testing.T, limits Limits, source string, packages ...Package) *
 	if err != nil {
 		t.Fatal(err)
 	}
-	in, err := program.NewInstance(nil, limits)
+	in, err := reload(t, env, program).NewInstance(nil, limits)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +128,7 @@ func TestPrices(t *testing.T) {
 	for _, test := range []struct {
 		name        string
 		gas, memory int64
-	}{{"Arithmetic", 475, 0}, {"Structs", 104, 120}, {"Slices", 603, 1680}, {"Recursive", 6401, 0}, {"Tree", 2884, 3000}} {
+	}{{"Arithmetic", 475, 0}, {"Structs", 104, 136}, {"Slices", 603, 1744}, {"Recursive", 6401, 0}, {"Tree", 2884, 3400}} {
 		res, err := in.Run(context.Background(), test.name, 13, 6)
 		if err != nil || res.GasUsed != test.gas || res.MemoryUsed != test.memory {
 			t.Errorf("{%q, %d, %d}, %v", test.name, res.GasUsed, res.MemoryUsed, err)

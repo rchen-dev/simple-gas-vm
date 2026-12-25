@@ -136,7 +136,7 @@ func (c *compiler) fill(info *types.Info, lit *ast.CompositeLit, n []uint64, p [
 		}
 		if kindOf(b) == kString {
 			if text := constant.StringVal(v); text != "" {
-				n[at.n+1], p[at.p] = uint64(len(text)), &object{s: text}
+				n[at.n+1], p[at.p] = uint64(len(text)), &object{s: text, fixed: true}
 			}
 			return true
 		}

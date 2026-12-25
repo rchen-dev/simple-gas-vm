@@ -45,7 +45,7 @@ const nnSource = `// Package nn runs neural nets.
 package nn
 
 // Dense computes one layer: out[o] = b[o] + the sum of w[o*len(in)+i]*in[i]. It
-// costs 1 gas for each weight. out must not overlap in.
+// costs 1 gas for each weight and each output. out must not overlap in.
 //
 //gas:1
 func Dense(out, w, b, in []float32)

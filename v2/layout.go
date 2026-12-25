@@ -37,8 +37,12 @@ func (e layoutError) Error() string { return string(e) }
 // cannot use and for types that are too large.
 func layoutOf(t types.Type) (l layout, err error) {
 	defer func() {
-		if e, ok := recover().(layoutError); ok {
-			err = e
+		switch r := recover().(type) {
+		case nil:
+		case layoutError:
+			err = r
+		default:
+			panic(r)
 		}
 	}()
 	return layouts{}.of(t), nil

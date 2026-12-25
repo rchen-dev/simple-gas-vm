@@ -24,6 +24,11 @@ var (
 	ErrNegativeShift   = errors.New("negative shift count")
 	ErrNilPointer      = errors.New("nil pointer or function")
 	ErrNilMap          = errors.New("assignment to an entry of a nil map")
+	// ErrState means that package variables hold more than Limits.State after
+	// a run.
+	ErrState = errors.New("package variables hold too much")
+	// ErrInternal is a bug in this package, or comes from a damaged program.
+	ErrInternal = errors.New("internal error")
 )
 
 // Panic is the error of a script that calls panic.
@@ -77,6 +82,8 @@ type hostEntry struct {
 	run  HostFunc
 	op   op // for functions that are instructions
 	arg  int32
+	// signature describes the parameters and results. See shape.
+	signature string
 }
 
 // library is a package that is written as a script.
@@ -193,6 +200,7 @@ func (e *Env) add(path, source string, funcs map[string]HostFunc, ops map[string
 		if err != nil {
 			return CompileError{pos, err.Error()}
 		}
+		entry.signature = shape(obj.Type())
 		e.hosts[obj] = len(e.funcs)
 		e.funcs = append(e.funcs, entry)
 	}

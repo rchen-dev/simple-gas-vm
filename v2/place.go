@@ -598,6 +598,16 @@ func (p *placer) assign() {
 		}
 	}
 
+	// lastUse is the last instruction of a block that needs a value.
+	lastUse := make([]map[int]int, len(p.fn.Blocks))
+	for b := range uses {
+		lastUse[b] = map[int]int{}
+		for i, list := range uses[b] {
+			for _, n := range list {
+				lastUse[b][n] = i
+			}
+		}
+	}
 	// neededAfter reports whether value n is needed after d is defined.
 	neededAfter := func(n int, d definition) bool {
 		if liveOut[d.block].has(n) {
@@ -605,13 +615,9 @@ func (p *placer) assign() {
 			e := defs[n]
 			return e.block != d.block || e.at <= d.at
 		}
-		for i := d.at + 1; i < len(uses[d.block]); i++ {
-			for _, u := range uses[d.block][i] {
-				if u == n {
-					e := defs[n]
-					return e.block != d.block || e.at <= d.at
-				}
-			}
+		if i, ok := lastUse[d.block][n]; ok && i > d.at {
+			e := defs[n]
+			return e.block != d.block || e.at <= d.at
 		}
 		return false
 	}

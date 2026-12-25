@@ -44,10 +44,12 @@ const (
 	opPanic     // fail with string r[a:], q[b]
 
 	// Moves.
-	opMov  // r[d] = r[a]
-	opMovN // r[d:d+b] = r[a:a+b]
-	opMovP // q[d:d+b] = q[a:a+b]
-	opZero // clear r[d:d+a] and q[e:e+b]
+	opMov   // r[d] = r[a]
+	opMovN  // r[d:d+b] = r[a:a+b]
+	opMovP  // q[d:d+b] = q[a:a+b]
+	opZero  // clear r[d:d+a] and q[e:e+b]
+	opConst // r[d:d+a] = constants from imm
+	opText  // q[d] = string constant imm
 
 	// Arithmetic: r[d] = r[a] op r[b].
 	opAdd
@@ -182,6 +184,8 @@ const (
 	opLog  // string at n: a, p: b
 	opMath // function imm of r[a] and r[a+1]
 	opDense
+
+	opCount // how many there are
 )
 
 // String conversions.
@@ -218,7 +222,7 @@ const (
 	slotsPerGas = 8
 	gasMap      = 4
 	bytesPerGas = 64
-	objectBytes = 80 // what an object takes besides its slots
+	objectBytes = 96 // what an object takes besides its slots
 	slotBytes   = 8
 )
 
@@ -230,28 +234,29 @@ type function struct {
 	lines     []int32
 	aux       []aux
 	consts    []uint64
-	constAt   int // where consts go in the frame
-	nilAt     int // where nils go in the reference bank
+	kept      layout // how many of consts and strs each frame gets
+	constAt   int    // where they go in the frame
+	nilAt     int    // where nils go in the reference bank
 	nils      int
-	strs      []*object // constants, at strAt in the reference bank
+	strs      []*object
 	strAt     int
 	switches  []switchTable
 	closureAt int  // where a closure finds its object, or -1
 	library   bool // not written by the author of the script
 	frame     layout
-	arguments layout
-	results   layout
 }
 
 // Program is a compiled script. It is safe for concurrent use.
 type Program struct {
-	env     *Env
+	hosts   []hostEntry
 	funcs   []*function
 	entries map[string]entry
 	init    int
 	globals layout
-	maps    []*mapType
-	tables  []constTable
+	// variables is the part of the globals before the constant tables.
+	variables layout
+	maps      []*mapType
+	tables    []constTable
 }
 
 type entry struct {

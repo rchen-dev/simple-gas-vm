@@ -12,8 +12,6 @@ import (
 	"golang.org/x/tools/go/ssa"
 )
 
-const maxSource = 1 << 20
-
 // Compile translates a script. filename is used in messages.
 func (e *Env) Compile(filename, source string) (prog *Program, err error) {
 	if len(source) > maxSource {
@@ -26,12 +24,15 @@ func (e *Env) Compile(filename, source string) (prog *Program, err error) {
 		case failure:
 			prog, err = nil, CompileError{files.Position(r.pos), r.message}
 		default:
-			panic(r)
+			prog, err = nil, fmt.Errorf("%w while compiling: %v", ErrInternal, r)
 		}
 	}()
 	file, err := parser.ParseFile(files, filename, source, parser.SkipObjectResolution)
 	if err != nil {
 		return nil, err
+	}
+	if pos, message := e.checkSize(file); message != "" {
+		return nil, CompileError{files.Position(pos), message}
 	}
 	if pos, message := check(file); message != "" {
 		return nil, CompileError{files.Position(pos), message}
@@ -51,7 +52,7 @@ func (e *Env) Compile(filename, source string) (prog *Program, err error) {
 	}
 
 	c := &compiler{env: e, files: files, layouts: layouts{}, ids: map[*ssa.Function]int{}, wrappers: map[int]int{},
-		globals: map[*ssa.Global]layout{}, mapTypes: map[types.Type]int32{}, prog: &Program{env: e, entries: map[string]entry{}}}
+		globals: map[*ssa.Global]layout{}, mapTypes: map[types.Type]int32{}, prog: &Program{hosts: e.funcs, entries: map[string]entry{}}}
 	tables := c.constTables(info)
 
 	build := ssa.NewProgram(files, ssa.InstantiateGenerics)
@@ -75,11 +76,17 @@ func (e *Env) Compile(filename, source string) (prog *Program, err error) {
 	main := build.CreatePackage(pkg, []*ast.File{file}, info, false)
 	main.Build()
 	c.main = main
+	isTable := map[string]bool{}
+	for _, t := range tables {
+		isTable[t.variable.Name()] = true
+	}
 	for _, name := range pkg.Scope().Names() {
-		if g, ok := main.Members[name].(*ssa.Global); ok {
+		if g, ok := main.Members[name].(*ssa.Global); ok && !isTable[name] {
 			c.global(g)
 		}
 	}
+	c.global(main.Var("init$guard"))
+	c.prog.variables = c.prog.globals
 	c.placeTables(tables)
 	c.prog.init = c.function(main.Func("init"))
 	for _, decl := range file.Decls {
@@ -170,9 +177,19 @@ type compiler struct {
 	mapTypes map[types.Type]int32
 	// tableSlots is the size of all constant tables so far.
 	tableSlots int
+	liveness   int
+	codeSize   int
+	current    token.Pos // the function being compiled
 }
 
 func (c *compiler) fail(pos token.Pos, message string) { panic(failure{pos, message}) }
+
+// grow counts what the compiled program takes.
+func (c *compiler) grow(n int) {
+	if c.codeSize += n; c.codeSize > maxCode {
+		c.fail(c.current, "script compiles to too much code")
+	}
+}
 
 func (c *compiler) global(g *ssa.Global) layout {
 	if at, ok := c.globals[g]; ok {
@@ -288,21 +305,24 @@ func (c *compiler) compile(fn *ssa.Function) *function {
 			}
 		}
 	}
+	c.checkLiveness(fn)
+	c.current = fn.Pos()
 	e := &emitter{compiler: c, placer: place(fn, c.layouts), src: fn, consts: map[string]int{}, texts: map[string]int{}}
 	e.out = &function{name: fn.Name()}
 	e.pass()
 	n, p, t := len(e.out.consts), e.out.nils, len(e.out.strs)
-	e.strings = t
-	e.out = &function{name: fn.Name(), consts: e.out.consts, nils: p, strs: e.out.strs, closureAt: e.closureAt, library: c.isLibrary(fn)}
-	e.scratchAt = e.size.plus(layout{n, t + p})
+	kept := e.out.kept
+	e.strings = kept.p
+	e.out = &function{name: fn.Name(), consts: e.out.consts, kept: kept, nils: p, strs: e.out.strs, closureAt: e.closureAt, library: c.isLibrary(fn)}
+	e.scratchAt = e.size.plus(kept).plus(layout{0, p})
 	e.argsAt = e.scratchAt.plus(e.maxScratch)
-	e.out.constAt, e.out.strAt, e.out.nilAt = e.size.n, e.size.p, e.size.p+t
+	e.out.constAt, e.out.strAt, e.out.nilAt = e.size.n, e.size.p, e.size.p+kept.p
 	e.out.frame = e.argsAt.plus(e.maxArgs)
 	if e.out.frame.n >= window || e.out.frame.p >= window {
 		panic(failure{fn.Pos(), "function is too large"})
 	}
 	e.pass()
-	if len(e.out.consts) != n || e.out.nils != p || len(e.out.strs) != t {
+	if len(e.out.consts) != n || e.out.nils != p || e.out.kept != kept || len(e.out.strs) != t {
 		panic("gasvm: passes differ")
 	}
 	return e.out
@@ -317,6 +337,7 @@ func (e *emitter) failf(format string, args ...any) {
 }
 
 func (e *emitter) emit(i instr) int {
+	e.grow(1)
 	e.out.code = append(e.out.code, i)
 	line := 0
 	if !e.out.library {
@@ -327,6 +348,7 @@ func (e *emitter) emit(i instr) int {
 }
 
 func (e *emitter) aux(a aux) int32 {
+	e.grow(8)
 	e.out.aux = append(e.out.aux, a)
 	return int32(len(e.out.aux) - 1)
 }
@@ -346,6 +368,11 @@ func (e *emitter) args(l layout) layout {
 
 func (e *emitter) constant(v uint64) int { return e.run(v) }
 
+// A new frame gets the first constants of its function, up to maxKept. That is
+// fast for normal functions. The others are loaded where they are used, so that
+// calling a function with thousands of constants costs no more than another.
+var maxKept = layout{64, 16}
+
 // run returns slots that hold the given numbers in a row.
 func (e *emitter) run(values ...uint64) int {
 	key := fmt.Sprint(values)
@@ -355,6 +382,12 @@ func (e *emitter) run(values ...uint64) int {
 		e.consts[key] = i
 		e.out.consts = append(e.out.consts, values...)
 	}
+	if i+len(values) > maxKept.n {
+		at := e.temp(layout{len(values), 0}).n
+		e.emit(instr{op: opConst, d: s(at), a: s(len(values)), imm: int32(i)})
+		return at
+	}
+	e.out.kept.n = max(e.out.kept.n, i+len(values))
 	return e.size.n + i
 }
 
@@ -372,9 +405,16 @@ func (e *emitter) text(v string) layout {
 	if !ok {
 		i = len(e.out.strs)
 		e.texts[v] = i
-		e.out.strs = append(e.out.strs, &object{s: v})
+		e.out.strs = append(e.out.strs, &object{s: v, fixed: true})
 	}
-	return layout{e.run(0, uint64(len(v))), e.size.p + i}
+	n := e.run(0, uint64(len(v)))
+	if i >= maxKept.p {
+		at := e.temp(layout{0, 1}).p
+		e.emit(instr{op: opText, d: s(at), imm: int32(i)})
+		return layout{n, at}
+	}
+	e.out.kept.p = max(e.out.kept.p, i+1)
+	return layout{n, e.size.p + i}
 }
 
 // s narrows a slot. The first pass may produce numbers that do not fit. The
@@ -414,11 +454,13 @@ func (e *emitter) constValue(c *ssa.Const) layout {
 	if c.Value == nil {
 		// The zero value of any type.
 		l := e.layouts.of(c.Type())
+		if l.n > maxZeros || l.p > maxZeros {
+			at := e.temp(l)
+			e.emit(instr{op: opZero, d: s(at.n), a: s(l.n), e: s(at.p), b: s(l.p)})
+			return at
+		}
 		at := layout{0, e.nil(l.p)}
-		if l.n > maxZeros {
-			at.n = e.temp(layout{l.n, 0}).n
-			e.emit(instr{op: opZero, d: s(at.n), a: s(l.n)})
-		} else if l.n > 0 {
+		if l.n > 0 {
 			at.n = e.run(make([]uint64, l.n)...)
 		}
 		return at
@@ -834,16 +876,12 @@ func (e *emitter) pass() {
 	e.starts = make([]int, len(e.src.Blocks))
 	e.fixups, e.stubs = nil, nil
 	e.scratch = layout{}
+	// The captured variables follow each other in the closure's object.
+	var off layout
 	for _, v := range e.src.FreeVars {
-		// The captured variables follow each other in the closure's object.
-		var off layout
-		for _, w := range e.src.FreeVars {
-			if w == v {
-				break
-			}
-			off = off.plus(e.layouts.of(w.Type()))
-		}
-		e.transfer(address{base: basePointer, at: layout{e.constant(0), e.closureAt}, off: off, scaled: -1}, e.at[v], e.layouts.of(v.Type()), false)
+		l := e.layouts.of(v.Type())
+		e.transfer(address{base: basePointer, at: layout{e.constant(0), e.closureAt}, off: off, scaled: -1}, e.at[v], l, false)
+		off = off.plus(l)
 	}
 	for i, b := range e.src.Blocks {
 		e.starts[i] = len(e.out.code)
@@ -1283,8 +1321,9 @@ func (c *compiler) mapType(t types.Type) int32 {
 			at = at.plus(c.layouts.of(t))
 		}
 		if d.key.slots() > 1000 {
-			panic(failure{token.NoPos, fmt.Sprintf("keys of type %s are too large", m.Key())})
+			panic(failure{c.current, fmt.Sprintf("keys of type %s are too large", m.Key())})
 		}
+		c.grow(d.key.slots())
 		add(m.Key())
 		id = int32(len(c.prog.maps))
 		c.mapTypes[t] = id

@@ -2,6 +2,7 @@ package gasvm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sync"
@@ -14,12 +15,19 @@ type object struct {
 	p []*object
 	s string
 	m *hashmap
+
+	open    layout // the slots before this may be written without asking
+	seen    uint64 // the last round of Instance.reach that found the object
+	singles int8   // writes that were logged one by one
+	fixed   bool   // a constant, which must never change
 }
 
 const (
 	window    = 1 << 16 // slots that an instruction can address
 	stackSize = 2 * window
 	maxDepth  = 1000
+	// maxStack is how many slots of each bank the frames of all calls may take.
+	maxStack = 8 * window
 	// ctxGas is how much gas is spent between looks at the context.
 	ctxGas = 1 << 16
 )
@@ -30,6 +38,8 @@ type machine struct {
 	p     []*object
 	calls []activation
 	host  Call
+	// inHost is true while code of the host runs.
+	inHost bool
 }
 
 type activation struct {
@@ -49,6 +59,14 @@ type Limits struct {
 	// Memory is how many bytes a run may allocate in total. Memory that is no
 	// longer in use still counts.
 	Memory int64
+	// State is how many bytes package variables may hold between runs, with
+	// everything that they refer to. 0 means as much as Memory. A run that
+	// leaves more behind fails.
+	State int64
+	// KeepFailed keeps the changes that a failed run made to package variables.
+	// Otherwise they are undone. A run that breaks the limit of State is undone
+	// in any case.
+	KeepFailed bool
 }
 
 // Instance is one script with its package variables. It must not be used by
@@ -58,6 +76,14 @@ type Instance struct {
 	host    any
 	limits  Limits
 	globals *object
+
+	// See state.go.
+	state    int64
+	log      []saved
+	relinked bool // references in old objects have changed
+	round    uint64
+	next     []*object
+	running  bool
 
 	// Log receives what the script passes to gas.Log. It may be nil.
 	Log func(text string)
@@ -132,11 +158,14 @@ func (c *Call) Charge(gas int64) error {
 // NewInstance sets up the package variables of a script. host is what host
 // functions find in Call.Host.
 func (p *Program) NewInstance(host any, limits Limits) (*Instance, error) {
-	if limits.Gas < 0 || limits.Memory < 0 || limits.Memory > maxSlots*slotBytes {
+	if limits.State == 0 {
+		limits.State = limits.Memory
+	}
+	if limits.Gas < 0 || limits.Memory < 0 || limits.Memory > maxSlots*slotBytes || limits.State < 0 {
 		return nil, fmt.Errorf("invalid limits")
 	}
-	if size := int64(p.globals.slots()) * slotBytes; size > limits.Memory {
-		return nil, fmt.Errorf("package variables take %d bytes: %w", size, ErrOutOfMemory)
+	if size := int64(p.globals.slots()) * slotBytes; size > limits.State {
+		return nil, fmt.Errorf("%w: %d bytes, and %d are allowed", ErrState, size, limits.State)
 	}
 	i := &Instance{program: p, host: host, limits: limits,
 		globals: &object{n: make([]uint64, p.globals.n), p: make([]*object, p.globals.p)}}
@@ -148,6 +177,7 @@ func (p *Program) NewInstance(host any, limits Limits) (*Instance, error) {
 			i.globals.p[h.p] = i.globals
 		}
 	}
+	i.globals.open, i.relinked = p.globals, true
 	if _, err := i.run(context.Background(), p.init, nil, nil, nil); err != nil {
 		return nil, err
 	}
@@ -248,23 +278,27 @@ func (i *Instance) run(ctx context.Context, fn int, args []uint64, texts []*obje
 	if err := ctx.Err(); err != nil {
 		return res, err
 	}
+	if i.running {
+		return res, fmt.Errorf("a script cannot be run by a function that it calls")
+	}
+	i.running = true
 	m := machines.Get().(*machine)
 	copy(m.n, args)
 	copy(m.p, texts)
-	fuel, mem, high, err := m.exec(ctx, i, i.program.funcs[fn])
+	fuel, mem, high, err := i.exec(ctx, m, i.program.funcs[fn], results, &res.Values)
+	i.running = false
 	res.GasUsed = i.limits.Gas - fuel
 	res.MemoryUsed = i.limits.Memory - mem
-	if err == nil {
-		var at layout
-		for _, kind := range results {
-			if kind == kString {
-				res.Values = append(res.Values, text(m.n[at.n:], m.p[at.p]))
-				at = at.plus(layout{2, 1})
-				continue
-			}
-			res.Values = append(res.Values, decode(m.n[at.n], kind))
-			at.n++
+	if err != nil && (!i.limits.KeepFailed || errors.Is(err, ErrInternal)) {
+		i.rollback()
+	} else if e := i.commit(); e != nil {
+		i.rollback()
+		if err == nil {
+			err = e
 		}
+	}
+	if err != nil {
+		res.Values = nil
 	}
 	// Do not keep the script's objects alive.
 	clear(m.p[:min(max(high, len(texts)), len(m.p))])
@@ -274,13 +308,43 @@ func (i *Instance) run(ctx context.Context, fn int, args []uint64, texts []*obje
 	return res, err
 }
 
+// exec runs a function and reads its results. A bug in this package must not stop the host, so it
+// becomes an error. A panic in a function of the host goes on.
+func (i *Instance) exec(ctx context.Context, m *machine, fn *function, results []int32, values *[]any) (left, mem int64, high int, err error) {
+	defer func() {
+		if m.inHost {
+			i.running = false
+			i.rollback()
+			return
+		}
+		if r := recover(); r != nil {
+			left, mem, high = 0, 0, len(m.p)
+			err = fmt.Errorf("%w: %v", ErrInternal, r)
+		}
+	}()
+	left, mem, high, err = m.exec(ctx, i, fn)
+	if err == nil {
+		var at layout
+		for _, kind := range results {
+			if kind == kString {
+				*values = append(*values, text(m.n[at.n:], m.p[at.p]))
+				at = at.plus(layout{2, 1})
+				continue
+			}
+			*values = append(*values, decode(m.n[at.n], kind))
+			at.n++
+		}
+	}
+	return left, mem, high, err
+}
+
 // grow makes room for a frame at n, p and the window after it.
 func (m *machine) grow(n, p int) {
 	if need := n + window; need > len(m.n) {
-		m.n = append(m.n, make([]uint64, need)...)
+		m.n = append(m.n, make([]uint64, min(need, maxStack-len(m.n)))...)
 	}
 	if need := p + window; need > len(m.p) {
-		m.p = append(m.p, make([]*object, need)...)
+		m.p = append(m.p, make([]*object, min(need, maxStack-len(m.p)))...)
 	}
 }
 
@@ -288,7 +352,7 @@ func (m *machine) grow(n, p int) {
 // and moves gas from the reserve to the fuel. The helpers of exec take and
 // return its variables, because closures would force them out of registers.
 func recharge(ctx context.Context, cost, fuel, reserve int64) (int64, int64, error) {
-	if cost > fuel+reserve {
+	if cost < 0 || cost > fuel+reserve {
 		return fuel, reserve, ErrOutOfGas
 	}
 	if err := ctx.Err(); err != nil {
@@ -308,7 +372,7 @@ func alloc(slots layout, mem int64) (*object, int64, error) {
 	if size > mem {
 		return nil, mem, ErrOutOfMemory
 	}
-	o := &object{}
+	o := &object{open: slots}
 	if slots.n > 0 {
 		o.n = make([]uint64, slots.n)
 	}
@@ -320,7 +384,7 @@ func alloc(slots layout, mem int64) (*object, int64, error) {
 
 // spend takes a price from the fuel.
 func spend(ctx context.Context, cost, fuel, reserve int64) (int64, int64, error) {
-	if cost <= fuel {
+	if cost >= 0 && cost <= fuel {
 		return fuel - cost, reserve, nil
 	}
 	return recharge(ctx, cost, fuel, reserve)
@@ -377,7 +441,7 @@ func regrown(s slice, elem layout, capacity, mem int64) (slice, int64, error) {
 func (m *machine) exec(ctx context.Context, in *Instance, fn *function) (left, mem int64, high int, err error) {
 	var (
 		funcs   = in.program.funcs
-		hosts   = in.program.env.funcs
+		hosts   = in.program.hosts
 		globals = in.globals
 		pc      = 0
 		nb, pb  = 0, 0
@@ -419,12 +483,50 @@ loop:
 		case opShiftCount:
 			err = ErrNegativeShift
 			break loop
-		case opLdP, opStP, opLdPd, opStPd:
+		case opLdP, opLdPd:
 			err = ErrNilPointer
 			break loop
-		case opLdFi, opStFi, opLdS, opStS, opLdGi, opStGi, opScale, opStrIdx:
+		case opLdFi, opStFi, opLdS, opLdGi, opScale, opStrIdx:
 			err = ErrIndexOutOfRange
 			break loop
+
+		// Stores can also stop at an object that is not open.
+		case opStG, opStGd:
+			at := uint32(i.imm)
+			if i.op == opStGd {
+				at += uint32(r[i.c])
+			}
+			in.ownN(globals, int(at), 1)
+			globals.n[at] = r[i.d]
+		case opStGi:
+			x := &fn.aux[i.imm]
+			if r[i.a] >= uint64(x.n) {
+				err = ErrIndexOutOfRange
+				break loop
+			}
+			at := uint32(x.off) + uint32(r[i.a])*uint32(i.e)
+			in.ownN(globals, int(at), 1)
+			globals.n[at] = r[i.d]
+		case opStP, opStPd:
+			o := q[i.b]
+			if o == nil {
+				err = ErrNilPointer
+				break loop
+			}
+			at := uint32(r[i.a]) + uint32(i.imm)
+			if i.op == opStPd {
+				at += uint32(r[i.c])
+			}
+			in.ownN(o, int(at), 1)
+			o.n[at] = r[i.d]
+		case opStS:
+			if r[i.c] >= r[i.a+1] {
+				err = ErrIndexOutOfRange
+				break loop
+			}
+			at := uint32(r[i.a]) + uint32(r[i.c])*uint32(i.e) + uint32(i.imm)
+			in.ownN(q[i.b], int(at), 1)
+			q[i.b].n[at] = r[i.d]
 
 		case opCall, opCallV:
 			target := int(i.imm)
@@ -447,6 +549,13 @@ loop:
 			nb += int(i.a)
 			pb += int(i.b)
 			if nb+window > len(m.n) || pb+window > len(m.p) {
+				if nb+window > maxStack || pb+window > maxStack {
+					fn = m.calls[len(m.calls)-1].fn
+					pc = m.calls[len(m.calls)-1].pc
+					m.calls = m.calls[:len(m.calls)-1]
+					err = ErrCallDepth
+					break loop
+				}
 				m.grow(nb, pb)
 			}
 			high = max(high, pb+fn.frame.p)
@@ -477,7 +586,10 @@ loop:
 			c := &m.host
 			c.Context, c.Host, c.fuel, c.mem = ctx, in.host, fuel+reserve, mem
 			c.n, c.p = r[i.a:], q[i.b:]
-			if err = h.run(c); err != nil {
+			m.inHost = true
+			err = h.run(c)
+			m.inHost = false
+			if err != nil {
 				fuel, reserve = c.fuel, 0
 				err = fmt.Errorf("%s: %w", h.name, err)
 				break loop
@@ -493,6 +605,10 @@ loop:
 		case opZero:
 			clear(r[i.d : int(i.d)+int(i.a)])
 			clear(q[i.e : int(i.e)+int(i.b)])
+		case opConst:
+			copy(r[i.d:int(i.d)+int(i.a)], fn.consts[i.imm:])
+		case opText:
+			q[i.d] = fn.strs[i.imm]
 		case opFToI:
 			r[i.d] = saturate(f64(r[i.a]), i.imm)
 		case opMin:
@@ -556,6 +672,8 @@ loop:
 				copy(r[i.d:int(i.d)+x.cnt.n], o.n[n:])
 				copy(q[i.e:int(i.e)+x.cnt.p], o.p[p:])
 			} else {
+				in.ownN(o, n, x.cnt.n)
+				in.ownP(o, p, x.cnt.p)
 				copy(o.n[n:n+x.cnt.n], r[i.d:])
 				copy(o.p[p:p+x.cnt.p], q[i.e:])
 			}
@@ -577,11 +695,8 @@ loop:
 				break loop
 			}
 			cost := gasSlots(int(c) * elem.slots())
-			if fuel -= cost; fuel < 0 {
-				fuel += cost
-				if fuel, reserve, err = recharge(ctx, cost, fuel, reserve); err != nil {
-					break loop
-				}
+			if fuel, reserve, err = spend(ctx, cost, fuel, reserve); err != nil {
+				break loop
 			}
 			var o *object
 			if o, mem, err = alloc(elem.times(int(c)), mem); err != nil {
@@ -635,19 +750,18 @@ loop:
 					}
 					cost += gasSlots(int(capacity) * x.cnt.slots())
 				}
-				if fuel -= cost; fuel < 0 {
-					fuel += cost
-					if fuel, reserve, err = recharge(ctx, cost, fuel, reserve); err != nil {
-						break loop
-					}
+				if fuel, reserve, err = spend(ctx, cost, fuel, reserve); err != nil {
+					break loop
 				}
 				if grow {
 					if to, mem, err = regrown(to, x.cnt, capacity, mem); err != nil {
 						break loop
 					}
 				}
-				toN := to.o.n[int(uint32(to.off))+int(to.n)*x.cnt.n:]
-				toP := to.o.p[int(to.off>>32)+int(to.n)*x.cnt.p:]
+				n, p := int(uint32(to.off))+int(to.n)*x.cnt.n, int(to.off>>32)+int(to.n)*x.cnt.p
+				in.ownN(to.o, n, int(count)*x.cnt.n)
+				in.ownP(to.o, p, int(count)*x.cnt.p)
+				toN, toP := to.o.n[n:], to.o.p[p:]
 				if i.op == opAppend {
 					from, at := q[uint16(src.p)], r[uint16(src.n)]
 					copy(toN[:int(count)*x.cnt.n], from.n[uint32(at):])
@@ -665,14 +779,13 @@ loop:
 			count := int(min(r[uint16(to.n+1)], r[uint16(from.n+1)]))
 			if count > 0 {
 				cost := gasSlots(count * x.cnt.slots())
-				if fuel -= cost; fuel < 0 {
-					fuel += cost
-					if fuel, reserve, err = recharge(ctx, cost, fuel, reserve); err != nil {
-						break loop
-					}
+				if fuel, reserve, err = spend(ctx, cost, fuel, reserve); err != nil {
+					break loop
 				}
 				d, s := q[uint16(to.p)], q[uint16(from.p)]
 				dn, sn := r[uint16(to.n)], r[uint16(from.n)]
+				in.ownN(d, int(uint32(dn)), count*x.cnt.n)
+				in.ownP(d, int(dn>>32), count*x.cnt.p)
 				copy(d.n[uint32(dn):int(uint32(dn))+count*x.cnt.n], s.n[uint32(sn):])
 				copy(d.p[dn>>32:int(dn>>32)+count*x.cnt.p], s.p[sn>>32:])
 			}
@@ -699,6 +812,8 @@ loop:
 			}
 			if o := q[i.b]; o != nil {
 				at := r[i.a]
+				in.ownN(o, int(uint32(at)), n*x.cnt.n)
+				in.ownP(o, int(at>>32), n*x.cnt.p)
 				clear(o.n[uint32(at) : int(uint32(at))+n*x.cnt.n])
 				clear(o.p[at>>32 : int(at>>32)+n*x.cnt.p])
 			}
@@ -792,7 +907,7 @@ loop:
 				break loop
 			}
 			mem -= objectBytes
-			q[i.e] = &object{m: &hashmap{t: in.program.maps[i.imm]}}
+			q[i.e] = &object{m: &hashmap{t: in.program.maps[i.imm]}, open: layout{1, 0}}
 		case opMapGet:
 			x := &fn.aux[i.imm]
 			row := -1
@@ -823,6 +938,7 @@ loop:
 			if fuel, reserve, err = spend(ctx, o.m.t.keyGas(r[i.a:]), fuel, reserve); err != nil {
 				break loop
 			}
+			in.ownMap(o)
 			row, slot := o.m.find(r[i.a:], q[i.b:])
 			if row < 0 {
 				if capacity, moves := o.m.room(); capacity > 0 || moves > 0 {
@@ -851,6 +967,7 @@ loop:
 					if fuel, reserve, err = spend(ctx, o.m.removeGas(), fuel, reserve); err != nil {
 						break loop
 					}
+					in.ownMap(o)
 					o.m.remove(row)
 				}
 			}
@@ -859,6 +976,7 @@ loop:
 				if fuel, reserve, err = spend(ctx, o.m.resetGas(), fuel, reserve); err != nil {
 					break loop
 				}
+				in.ownMap(o)
 				o.m.reset()
 			}
 		case opMapLen:
@@ -907,7 +1025,9 @@ loop:
 				break loop
 			}
 			if in.Log != nil {
+				m.inHost = true
 				in.Log(v)
+				m.inHost = false
 			}
 		case opMath:
 			r[i.a] = mathTable[i.imm].run(r[i.a], r[i.a+1])
@@ -919,12 +1039,9 @@ loop:
 				err = errDenseShape
 				break loop
 			}
-			cost := int64(nOut * nIn)
-			if fuel -= cost; fuel < 0 {
-				fuel += cost
-				if fuel, reserve, err = recharge(ctx, cost, fuel, reserve); err != nil {
-					break loop
-				}
+			cost := int64(nOut*nIn + nOut)
+			if fuel, reserve, err = spend(ctx, cost, fuel, reserve); err != nil {
+				break loop
 			}
 			if nOut > 0 {
 				o := q[i.b:]
@@ -938,9 +1055,12 @@ loop:
 					x = o[3].n[inAt : inAt+nIn]
 					w = o[1].n[wAt : wAt+nOut*nIn]
 				}
+				in.ownN(o[0], int(outAt), int(nOut))
 				dense(o[0].n[outAt:outAt+nOut], w, o[2].n[bAt:bAt+nOut], x)
 				if in.Dense != nil {
+					m.inHost = true
 					in.observe(s, o, o[0].n[outAt:outAt+nOut], x)
+					m.inHost = false
 				}
 			}
 		default:
@@ -1147,6 +1267,9 @@ func fast(fn *function, pc int, r *[window]uint64, q *[window]*object, g *object
 		case opLdG:
 			r[i.d] = g.n[i.imm]
 		case opStG:
+			if uint(uint32(i.imm)) >= uint(g.open.n) {
+				return pc - 1, fuel
+			}
 			g.n[i.imm] = r[i.d]
 		case opLdP:
 			o := q[i.b]
@@ -1159,7 +1282,11 @@ func fast(fn *function, pc int, r *[window]uint64, q *[window]*object, g *object
 			if o == nil {
 				return pc - 1, fuel
 			}
-			o.n[uint32(r[i.a])+uint32(i.imm)] = r[i.d]
+			at := uint32(r[i.a]) + uint32(i.imm)
+			if uint(at) >= uint(o.open.n) {
+				return pc - 1, fuel
+			}
+			o.n[at] = r[i.d]
 		case opLdS:
 			if r[i.c] >= r[i.a+1] {
 				return pc - 1, fuel
@@ -1169,7 +1296,12 @@ func fast(fn *function, pc int, r *[window]uint64, q *[window]*object, g *object
 			if r[i.c] >= r[i.a+1] {
 				return pc - 1, fuel
 			}
-			q[i.b].n[uint32(r[i.a])+uint32(r[i.c])*uint32(i.e)+uint32(i.imm)] = r[i.d]
+			o := q[i.b]
+			at := uint32(r[i.a]) + uint32(r[i.c])*uint32(i.e) + uint32(i.imm)
+			if uint(at) >= uint(o.open.n) {
+				return pc - 1, fuel
+			}
+			o.n[at] = r[i.d]
 		case opScale:
 			x := &fn.aux[i.imm]
 			if r[i.a] >= uint64(x.n) {
@@ -1187,7 +1319,11 @@ func fast(fn *function, pc int, r *[window]uint64, q *[window]*object, g *object
 			if r[i.a] >= uint64(x.n) {
 				return pc - 1, fuel
 			}
-			g.n[uint32(x.off)+uint32(r[i.a])*uint32(i.e)] = r[i.d]
+			at := uint32(x.off) + uint32(r[i.a])*uint32(i.e)
+			if uint(at) >= uint(g.open.n) {
+				return pc - 1, fuel
+			}
+			g.n[at] = r[i.d]
 		case opLdFd:
 			r[i.d] = r[uint16(uint32(i.imm)+uint32(r[i.c]))]
 		case opStFd:
@@ -1195,7 +1331,11 @@ func fast(fn *function, pc int, r *[window]uint64, q *[window]*object, g *object
 		case opLdGd:
 			r[i.d] = g.n[uint32(i.imm)+uint32(r[i.c])]
 		case opStGd:
-			g.n[uint32(i.imm)+uint32(r[i.c])] = r[i.d]
+			at := uint32(i.imm) + uint32(r[i.c])
+			if uint(at) >= uint(g.open.n) {
+				return pc - 1, fuel
+			}
+			g.n[at] = r[i.d]
 		case opLdPd:
 			o := q[i.b]
 			if o == nil {
@@ -1207,7 +1347,11 @@ func fast(fn *function, pc int, r *[window]uint64, q *[window]*object, g *object
 			if o == nil {
 				return pc - 1, fuel
 			}
-			o.n[uint32(r[i.a])+uint32(i.imm)+uint32(r[i.c])] = r[i.d]
+			at := uint32(r[i.a]) + uint32(i.imm) + uint32(r[i.c])
+			if uint(at) >= uint(o.open.n) {
+				return pc - 1, fuel
+			}
+			o.n[at] = r[i.d]
 		case opSwitch:
 			t := &fn.switches[i.imm]
 			v := r[i.a]
@@ -1239,14 +1383,14 @@ func fast(fn *function, pc int, r *[window]uint64, q *[window]*object, g *object
 // enter writes the constants of a function into its new frame.
 func (fn *function) enter(r *[window]uint64, q *[window]*object) {
 	at := r[uint16(fn.constAt):]
-	for i, c := range fn.consts {
+	for i, c := range fn.consts[:fn.kept.n] {
 		at[i] = c
 	}
 	if fn.nils > 0 {
 		clear(q[fn.nilAt : fn.nilAt+fn.nils])
 	}
-	if len(fn.strs) > 0 {
-		copy(q[fn.strAt:fn.strAt+len(fn.strs)], fn.strs)
+	if fn.kept.p > 0 {
+		copy(q[fn.strAt:fn.strAt+fn.kept.p], fn.strs)
 	}
 }
 
