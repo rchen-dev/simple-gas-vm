@@ -1,6 +1,6 @@
 # Gas VM v2: scripts are Go
 
-**Status:** phase 1 is done and passed its check. See [Phase 1 results](#phase-1-results). Work on v2 happens on `main`, in `v2/`. The `1.x` branch keeps v1 for fixes and any 1.5 release.
+**Status:** phases 1 and 2 are done and passed their checks. See [Phase 1 results](#phase-1-results) and [Phase 2 results](#phase-2-results). Phase 3 is next. Work on v2 happens on `main`, in `v2/`. The `1.x` branch keeps v1 for fixes and any 1.5 release.
 
 Numbers marked † come from throwaway experiments on 2026-12-25 (Go 1.24.0, `x/tools` v0.31.0, a busy Ryzen 7 7700X). Use them for scale, not as benchmarks.
 
@@ -296,10 +296,10 @@ Scripts must be ported by hand, and every gas budget must be retuned.
 | Downside | How bad | Plan |
 | --- | --- | --- |
 | **"It's Go" sets high expectations.** People will try `fmt.Println` and `error`. | Medium | Error messages that name the replacement. Reconsider interfaces after the first port. |
-| **Compiling is slower**, about 6 to 8 times: 2 ms for 4 KB, where v1 takes 0.3 ms. | Low | Compile once and save the bytecode. |
+| **Compiling is slower**, about 6 to 9 times: 2 ms for 4 KB, where v1 takes 0.3 ms. | Low | Compile once and save the bytecode. |
 | **Gas depends on `x/tools`.** If a game or another dependency upgrades it, prices can shift. | High | Tests with exact gas for a set of scripts. Replays use saved bytecode. If it still hurts, copy `go/ssa` into the repo: about 17,000 lines, BSD licence. |
 | **Compiling can be attacked.** Go's libraries assume friendly input. 14 nested structs kept Go's size function busy for 2 s, and 16 for 19 s†. Go's type checker has the same weakness, so checking sizes afterwards is too late. Doubling a string constant doubles memory with each line. | High for public servers | Nested types are fixed: a check of the syntax tree runs before the type checker. String constants are open until phase 3. Fuzzing. Public servers should still compile in a separate process with a timeout. |
-| **Large weight tables are slow.** 100,000 floats became 200,008 instructions and took 0.5 s and 187 MB to compile†. | High for neural nets | Pull constant tables out before `go/ssa` sees them and store them as data, as v1 does. |
+| **Large weight tables compile slowly.** 100,000 floats take 0.23 s and 139 MB, down from 0.5 s and 187 MB†. | Medium for neural nets | Constant tables are now stored as data. The rest is Go's parser and type checker. Compile once and save the bytecode. |
 | **Gas is harder to predict.** Prices follow `go/ssa` output, not source lines. | Medium | A `gasvm run -gas` command that shows gas per line. |
 | **More code to own**: maps, strings, closures, copying and rollback, where v1 has about 2,700 lines without tests. | Medium | Keep the exclusion list firm. Run the same scripts in real Go and compare the results. |
 
@@ -310,7 +310,7 @@ Each phase ends with a check. If one fails, stop and rethink.
 **1. Prove the speed. Done.** Numbers, structs, arrays, slices, functions, `if`, `for` and basic gas. Choose how values are stored.
 *Check:* the v1 arithmetic, host-call and dense benchmarks from rts-agent, rewritten in Go, take no longer than v1 on the same machine. If they do and can't be fixed, compare against WebAssembly before going on.
 
-**2. Finish the language.** Strings, maps, pointers, methods, lambdas, constant `switch`, constant tables, packages and the feature table.
+**2. Finish the language. Done.** Strings, maps, pointers, methods, lambdas, constant `switch`, constant tables, packages and the feature table.
 *Check:* every row of the feature table has a passing test. A set of scripts gives the same results as real Go, apart from the listed differences.
 
 **3. Make it safe.** Memory caps, rollback, call depth, compile limits, saved bytecode with a verifier, and fuzzing.
@@ -347,9 +347,52 @@ The host calls use v2's low-level interface. See [friction](#friction-and-what-w
 
 **Known gaps**
 
-- Two-dimensional arrays are slow, about 90 ns per element for a read, a write and a sum.
+- Two-dimensional arrays were slow, about 90 ns per element for a read, a write and a sum. Phase 2 brought this down to 30 ns.
 - Host functions can't take slices or pointers yet, and API files can't declare variables or methods.
-- Strings, maps, lambdas, constant `switch` and constant tables are phase 2, as planned.
+
+## Phase 2 results
+
+Everything marked **In** under [Scope](#scope) works, except what a game's API file needs (phase 4) and the limits of phase 3. [LANGUAGE.md](v2/LANGUAGE.md) is the generated page for script authors, and `v2/features.go` is the table behind it.
+
+Same machine and benchmarks as phase 1. Compare the columns only within a row, because the machine was less busy this time.
+
+| Benchmark | v1 | v2 | |
+| --- | --- | --- | --- |
+| Arithmetic, 1,000 rounds | 97.8 µs | 13.2 µs | 7.4 times faster |
+| 1,000 host calls | 78.8 µs | 14.7 µs | 5.4 times faster |
+| 64-64-32 neural net | 18.6 µs | 8.5 µs | 2.2 times faster |
+| Weakest of 64 units | 12.1 µs | 4.6 µs | 2.6 times faster |
+| Empty run | 54 ns | 67 ns | 25% slower |
+| Compile 4 KB | 0.25 ms | 2.2 ms | 8.8 times slower |
+
+| New in v2 | Time | Gas |
+| --- | --- | --- |
+| Loop round with a 50-case `switch` | 14 ns | 8 |
+| Loop round with `m[k] += v` | 62 ns | 13 |
+| Loop round with a call to a lambda | 34 ns | 11 |
+| `slices.SortFunc` on 64 numbers | 17 µs | 8,900 |
+| Compile a table of 100,000 floats | 0.23 s, 139 MB | |
+
+**How it is tested**
+
+- Every row of the feature table has a passing test, and a test fails if a Go keyword, predeclared name, syntax node or SSA instruction has no row.
+- 36 functions and 400 random programs give the same results as real Go. Another 3,200 random programs were run once.
+- Rules in the compiler and the map were broken on purpose to see whether a test notices. That led to new tests for `switch` detection.
+- The math functions are within 4 units in the last place of Go's, and `Mod` is exact. A test pins their bits. It passes on 64-bit and 32-bit x86, but has not run on ARM.
+
+**Decisions made on the way**
+
+- **`if` chains are switches too.** `go/ssa` doesn't tell them apart. Three or more tests of one value against constants, with nothing in between, cost the same as a `switch`.
+- **Our own math functions.** Go computes some of them differently on each CPU. Go's `math.Log` on amd64 is also wrong for the tiniest numbers.
+- **Map hashes are seeded per process**, so nobody can prepare keys that collide. Nothing a script sees depends on the hash.
+- **Library functions are blamed on the script.** An error inside `slices.Min` reports the script line that called it.
+
+**Known gaps**
+
+- Joining a constant string to itself, line after line, still uses unlimited memory in the compiler. Phase 3.
+- A failed run keeps its changes to package variables. Phase 3.
+- The language page has 73 lines, and the target for phase 4 is under 60. The example gets shorter once games can return slices.
+- A large table still takes 1.4 KB per element while compiling, mostly in Go's parser and type checker.
 
 ## Decisions to confirm
 

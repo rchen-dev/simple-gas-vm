@@ -13,6 +13,9 @@ import (
 //	float          n: its IEEE 754 bits
 //	pointer        n: packed offsets into the object  p: the object
 //	slice          n: packed offsets, len, cap        p: the object
+//	string         n: offset and length in the text   p: the object with the text
+//	map                                               p: the object with the map
+//	function       n: its number + 1, or 0 for nil    p: the captured variables
 //	struct, array  the slots of their parts, in order
 type layout struct{ n, p int }
 
@@ -57,8 +60,8 @@ func (m layouts) of(t types.Type) layout {
 			u.Kind() == types.Float32, u.Kind() == types.Float64, u.Kind() == types.UntypedFloat:
 			l = layout{1, 0}
 		case u.Info()&types.IsString != 0:
-			panic(layoutError("strings are not supported yet"))
-		case u.Kind() == types.UntypedNil:
+			l = layout{2, 1}
+		case u.Kind() == types.UntypedNil, u.Kind() == types.Invalid: // Invalid stands for unused results of range
 		default:
 			panic(layoutError(fmt.Sprintf("type %s is not available in scripts", t)))
 		}
@@ -83,12 +86,16 @@ func (m layouts) of(t types.Type) layout {
 			m.check(l, t)
 		}
 	case *types.Map:
-		panic(layoutError("maps are not supported yet"))
+		l = layout{0, 1}
 	case *types.Signature:
-		panic(layoutError("function values are not supported yet"))
+		l = layout{1, 1}
 	case *types.Interface:
-		panic(layoutError("interfaces are not available in scripts"))
+		panic(layoutError(missing("interfaces")))
 	default:
+		if t.String() == "iter" { // the state of a range loop in go/ssa
+			l = layout{3, 1}
+			break
+		}
 		panic(layoutError(fmt.Sprintf("type %s is not available in scripts", t)))
 	}
 	m[t] = l

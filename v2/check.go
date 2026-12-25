@@ -3,6 +3,7 @@ package gasvm
 import (
 	"go/ast"
 	"go/token"
+	"go/types"
 )
 
 // check rejects the parts of Go that scripts do not have. It runs before the
@@ -21,34 +22,62 @@ func check(file *ast.File) (pos token.Pos, message string) {
 		switch n := n.(type) {
 		case *ast.FuncDecl:
 			if n.Type.TypeParams != nil {
-				return no(n, "scripts cannot declare generic functions")
+				return no(n, missing("declaring generic functions and types"))
 			}
 			if n.Body == nil {
 				return no(n, "function has no body")
 			}
 		case *ast.TypeSpec:
 			if n.TypeParams != nil {
-				return no(n, "scripts cannot declare generic types")
+				return no(n, missing("declaring generic functions and types"))
 			}
-		case *ast.GoStmt:
-			return no(n, "go is not available in scripts")
+		case *ast.GoStmt, *ast.SelectStmt:
+			return no(n, missing("goroutines and select"))
 		case *ast.DeferStmt:
-			return no(n, "defer is not available in scripts; use plain code")
-		case *ast.SelectStmt:
-			return no(n, "select is not available in scripts")
+			return no(n, missing("defer"))
 		case *ast.ChanType, *ast.SendStmt:
-			return no(n, "channels are not available in scripts")
-		case *ast.TypeSwitchStmt, *ast.TypeAssertExpr:
-			return no(n, "type switches and type assertions are not available in scripts")
-		case *ast.InterfaceType:
-			return no(n, "interfaces are not available in scripts; use named types and switch")
-		case *ast.MapType:
-			return no(n, "maps are not supported yet")
-		case *ast.FuncLit:
-			return no(n, "function literals are not supported yet")
+			return no(n, missing("channels"))
+		case *ast.TypeSwitchStmt, *ast.TypeAssertExpr, *ast.InterfaceType:
+			return no(n, missing("interfaces"))
+		}
+		return true
+	})
+	return pos, message
+}
+
+// checkUses rejects what only shows after type checking: predeclared names that
+// scripts do not have, unless the script has given them a meaning of its own,
+// and loops over functions.
+func checkUses(file *ast.File, info *types.Info) (pos token.Pos, message string) {
+	ast.Inspect(file, func(n ast.Node) bool {
+		if message != "" {
+			return false
+		}
+		switch n := n.(type) {
 		case *ast.Ident:
-			if n.Name == "recover" {
-				return no(n, "recover is not available in scripts")
+			if obj := info.Uses[n]; obj != nil && obj.Parent() == types.Universe {
+				switch n.Name {
+				case "recover":
+					pos, message = n.Pos(), missing("recover")
+				case "any", "error", "comparable":
+					pos, message = n.Pos(), missing("interfaces")
+				case "complex64", "complex128", "complex", "real", "imag":
+					pos, message = n.Pos(), missing("complex numbers")
+				case "uintptr":
+					pos, message = n.Pos(), missing("uintptr")
+				case "print", "println":
+					pos, message = n.Pos(), missing("print and println")
+				}
+			}
+		case *ast.BasicLit:
+			if n.Kind == token.IMAG {
+				pos, message = n.Pos(), missing("complex numbers")
+			}
+		case *ast.RangeStmt:
+			if t := info.TypeOf(n.X); t != nil {
+				if _, ok := t.Underlying().(*types.Signature); ok {
+					pos, message = n.Pos(), missing("range over functions")
+				}
 			}
 		}
 		return true

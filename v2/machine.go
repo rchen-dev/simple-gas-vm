@@ -5,12 +5,15 @@ import (
 	"fmt"
 	"math"
 	"sync"
+	"unicode/utf8"
 )
 
 // object is a piece of memory that references point to.
 type object struct {
 	n []uint64
 	p []*object
+	s string
+	m *hashmap
 }
 
 const (
@@ -55,6 +58,19 @@ type Instance struct {
 	host    any
 	limits  Limits
 	globals *object
+
+	// Log receives what the script passes to gas.Log. It may be nil.
+	Log func(text string)
+	// Dense sees every call of nn.Dense, and may change its output. It is for
+	// tools that train nets. Leave it nil where results must be reproducible.
+	Dense func(DenseCall)
+}
+
+// DenseCall is a call of nn.Dense. Weights and Biases name the package
+// variables that were used, or are empty.
+type DenseCall struct {
+	Weights, Biases string
+	In, Out         []float32
 }
 
 // Result is what a run returned and used.
@@ -71,7 +87,24 @@ type Call struct {
 	Context context.Context
 	Host    any
 	fuel    int64
+	mem     int64
 	n       []uint64
+	p       []*object
+}
+
+// String returns the string whose parts are at n in the numbers and at p in the
+// references. A string counts as two numbers and one reference.
+func (c *Call) String(n, p int) string { return text(c.n[n:], c.p[p]) }
+
+// SetString sets a result. The text counts as memory of the script.
+func (c *Call) SetString(n, p int, v string) error {
+	o, mem, err := newText(v, c.mem)
+	if err != nil {
+		return err
+	}
+	c.mem = mem
+	c.n[n], c.n[n+1], c.p[p] = 0, uint64(len(v)), o
+	return nil
 }
 
 func (c *Call) Int(i int) int64             { return int64(c.n[i]) }
@@ -102,9 +135,20 @@ func (p *Program) NewInstance(host any, limits Limits) (*Instance, error) {
 	if limits.Gas < 0 || limits.Memory < 0 || limits.Memory > maxSlots*slotBytes {
 		return nil, fmt.Errorf("invalid limits")
 	}
+	if size := int64(p.globals.slots()) * slotBytes; size > limits.Memory {
+		return nil, fmt.Errorf("package variables take %d bytes: %w", size, ErrOutOfMemory)
+	}
 	i := &Instance{program: p, host: host, limits: limits,
-		globals: &object{make([]uint64, p.globals.n), make([]*object, p.globals.p)}}
-	if _, err := i.run(context.Background(), p.init, nil, nil); err != nil {
+		globals: &object{n: make([]uint64, p.globals.n), p: make([]*object, p.globals.p)}}
+	for _, t := range p.tables {
+		copy(i.globals.n[t.at.n:], t.n)
+		copy(i.globals.p[t.at.p:], t.p)
+		if h := t.header; h != nil {
+			i.globals.n[h.n], i.globals.n[h.n+1], i.globals.n[h.n+2] = t.at.packed(), uint64(t.length), uint64(t.length)
+			i.globals.p[h.p] = i.globals
+		}
+	}
+	if _, err := i.run(context.Background(), p.init, nil, nil, nil); err != nil {
 		return nil, err
 	}
 	return i, nil
@@ -115,7 +159,7 @@ func (p *Program) NewInstance(host any, limits Limits) (*Instance, error) {
 func (i *Instance) Run(ctx context.Context, name string, args ...any) (Result, error) {
 	e, ok := i.program.entries[name]
 	if !ok {
-		return Result{}, fmt.Errorf("script has no exported function %s with only numbers and bools", name)
+		return Result{}, fmt.Errorf("script has no exported function %s that takes and returns only numbers, bools and strings", name)
 	}
 	if len(args) != len(e.params) {
 		return Result{}, fmt.Errorf("%s takes %d arguments, not %d", name, len(e.params), len(args))
@@ -125,14 +169,20 @@ func (i *Instance) Run(ctx context.Context, name string, args ...any) (Result, e
 	}
 	var in [8]uint64
 	slots := in[:0]
+	var texts []*object
 	for j, a := range args {
+		if v, ok := a.(string); ok && e.params[j] == kString {
+			slots = append(slots, 0, uint64(len(v)))
+			texts = append(texts, &object{s: v})
+			continue
+		}
 		v, kind := encode(a)
 		if kind != e.params[j] {
 			return Result{}, fmt.Errorf("argument %d of %s has the wrong type %T", j+1, name, a)
 		}
 		slots = append(slots, v)
 	}
-	return i.run(ctx, e.fn, slots, e.results)
+	return i.run(ctx, e.fn, slots, texts, e.results)
 }
 
 func encode(v any) (uint64, int32) {
@@ -193,23 +243,31 @@ func f64(v uint64) float64  { return math.Float64frombits(v) }
 func uf32(v float32) uint64 { return uint64(math.Float32bits(v)) }
 func uf64(v float64) uint64 { return math.Float64bits(v) }
 
-func (i *Instance) run(ctx context.Context, fn int, args []uint64, results []int32) (Result, error) {
+func (i *Instance) run(ctx context.Context, fn int, args []uint64, texts []*object, results []int32) (Result, error) {
 	var res Result
 	if err := ctx.Err(); err != nil {
 		return res, err
 	}
 	m := machines.Get().(*machine)
 	copy(m.n, args)
+	copy(m.p, texts)
 	fuel, mem, high, err := m.exec(ctx, i, i.program.funcs[fn])
 	res.GasUsed = i.limits.Gas - fuel
 	res.MemoryUsed = i.limits.Memory - mem
 	if err == nil {
-		for j, kind := range results {
-			res.Values = append(res.Values, decode(m.n[j], kind))
+		var at layout
+		for _, kind := range results {
+			if kind == kString {
+				res.Values = append(res.Values, text(m.n[at.n:], m.p[at.p]))
+				at = at.plus(layout{2, 1})
+				continue
+			}
+			res.Values = append(res.Values, decode(m.n[at.n], kind))
+			at.n++
 		}
 	}
 	// Do not keep the script's objects alive.
-	clear(m.p[:min(high, len(m.p))])
+	clear(m.p[:min(max(high, len(texts)), len(m.p))])
 	m.calls = m.calls[:0]
 	m.host = Call{}
 	machines.Put(m)
@@ -260,6 +318,28 @@ func alloc(slots layout, mem int64) (*object, int64, error) {
 	return o, mem - size, nil
 }
 
+// spend takes a price from the fuel.
+func spend(ctx context.Context, cost, fuel, reserve int64) (int64, int64, error) {
+	if cost <= fuel {
+		return fuel - cost, reserve, nil
+	}
+	return recharge(ctx, cost, fuel, reserve)
+}
+
+// textBytes is the memory that a string takes.
+func textBytes(n int64) int64 { return objectBytes + (n+slotBytes-1)/slotBytes*slotBytes }
+
+func newText(v string, mem int64) (*object, int64, error) {
+	if len(v) == 0 {
+		return nil, mem, nil
+	}
+	size := textBytes(int64(len(v)))
+	if size > mem {
+		return nil, mem, ErrOutOfMemory
+	}
+	return &object{s: v}, mem - size, nil
+}
+
 // slice is a slice value outside the frame.
 type slice struct {
 	o      *object
@@ -299,7 +379,6 @@ func (m *machine) exec(ctx context.Context, in *Instance, fn *function) (left, m
 		funcs   = in.program.funcs
 		hosts   = in.program.env.funcs
 		globals = in.globals
-		code    = fn.code
 		pc      = 0
 		nb, pb  = 0, 0
 		r       = (*[window]uint64)(m.n)
@@ -318,8 +397,8 @@ func (m *machine) exec(ctx context.Context, in *Instance, fn *function) (left, m
 
 loop:
 	for {
-		pc, fuel = fast(code, pc, r, q, globals, fuel)
-		i := &code[pc]
+		pc, fuel = fast(fn, pc, r, q, globals, fuel)
+		i := &fn.code[pc]
 		pc++
 		switch i.op {
 		// The fast loop stops at an instruction that it cannot complete. For
@@ -340,21 +419,31 @@ loop:
 		case opShiftCount:
 			err = ErrNegativeShift
 			break loop
-		case opLdP, opStP:
+		case opLdP, opStP, opLdPd, opStPd:
 			err = ErrNilPointer
 			break loop
-		case opLdFi, opStFi, opLdS, opStS:
+		case opLdFi, opStFi, opLdS, opStS, opLdGi, opStGi, opScale, opStrIdx:
 			err = ErrIndexOutOfRange
 			break loop
 
-		case opCall:
+		case opCall, opCallV:
+			target := int(i.imm)
+			var closure *object
+			if i.op == opCallV {
+				target = int(r[i.c]) - 1
+				closure = q[i.e]
+				if target < 0 || target >= len(funcs) {
+					err = ErrNilPointer
+					break loop
+				}
+			}
 			if len(m.calls) >= maxDepth {
 				err = ErrCallDepth
 				break loop
 			}
 			m.calls = append(m.calls, activation{fn, pc, nb, pb})
-			fn = funcs[i.imm]
-			code, pc = fn.code, 0
+			fn = funcs[target]
+			pc = 0
 			nb += int(i.a)
 			pb += int(i.b)
 			if nb+window > len(m.n) || pb+window > len(m.p) {
@@ -364,6 +453,9 @@ loop:
 			r = (*[window]uint64)(m.n[nb:])
 			q = (*[window]*object)(m.p[pb:])
 			fn.enter(r, q)
+			if fn.closureAt >= 0 {
+				q[uint16(fn.closureAt)] = closure
+			}
 		case opRet:
 			top := len(m.calls) - 1
 			if top < 0 {
@@ -372,7 +464,6 @@ loop:
 			a := &m.calls[top]
 			fn, pc, nb, pb = a.fn, a.pc, a.n, a.p
 			m.calls = m.calls[:top]
-			code = fn.code
 			r = (*[window]uint64)(m.n[nb:])
 			q = (*[window]*object)(m.p[pb:])
 		case opHost:
@@ -384,13 +475,14 @@ loop:
 				}
 			}
 			c := &m.host
-			c.Context, c.Host, c.fuel = ctx, in.host, fuel+reserve
-			c.n = r[i.a:]
+			c.Context, c.Host, c.fuel, c.mem = ctx, in.host, fuel+reserve, mem
+			c.n, c.p = r[i.a:], q[i.b:]
 			if err = h.run(c); err != nil {
 				fuel, reserve = c.fuel, 0
 				err = fmt.Errorf("%s: %w", h.name, err)
 				break loop
 			}
+			mem = c.mem
 			if spent := fuel + reserve - c.fuel; spent <= fuel {
 				fuel -= spent
 			} else {
@@ -407,13 +499,6 @@ loop:
 			r[i.d] = minMax(r[i.a], r[i.b], i.imm, false)
 		case opMax:
 			r[i.d] = minMax(r[i.a], r[i.b], i.imm, true)
-		case opScale:
-			x := &fn.aux[i.imm]
-			if r[i.a] >= uint64(x.n) {
-				err = ErrIndexOutOfRange
-				break loop
-			}
-			r[i.d] = r[i.a]*x.stride + r[i.b]
 		case opLeaG:
 			r[i.d], q[i.e] = fn.aux[i.imm].off+r[i.c], globals
 		case opLeaP:
@@ -430,20 +515,7 @@ loop:
 				break loop
 			}
 			r[i.d], q[i.e] = r[i.a]+r[i.c]*x.stride+x.off, q[i.b]
-		case opLdGi:
-			x := &fn.aux[i.imm]
-			if r[i.a] >= uint64(x.n) {
-				err = ErrIndexOutOfRange
-				break loop
-			}
-			r[i.d] = globals.n[uint32(x.off)+uint32(r[i.a])*uint32(i.e)]
-		case opStGi:
-			x := &fn.aux[i.imm]
-			if r[i.a] >= uint64(x.n) {
-				err = ErrIndexOutOfRange
-				break loop
-			}
-			globals.n[uint32(x.off)+uint32(r[i.a])*uint32(i.e)] = r[i.d]
+
 		case opLdFN, opStFN:
 			x := &fn.aux[i.imm]
 			at := r[i.c]
@@ -605,17 +677,240 @@ loop:
 				copy(d.p[dn>>32:int(dn>>32)+count*x.cnt.p], s.p[sn>>32:])
 			}
 			r[i.d] = uint64(count)
-		case opMath:
-			v := f64(r[i.a])
-			switch i.imm {
-			case mathTanh:
-				v = math.Tanh(v)
-			case mathSqrt:
-				v = math.Sqrt(v)
-			case mathAbs:
-				v = math.Abs(v)
+		case opPanic:
+			err = Panic(text(r[i.a:], q[i.b]))
+			break loop
+		case opSwitchStr:
+			t := &fn.switches[i.imm]
+			v := text(r[i.a:], q[i.b])
+			if fuel, reserve, err = spend(ctx, int64(len(v))/bytesPerGas, fuel, reserve); err != nil {
+				break loop
 			}
-			r[i.a] = uf64(v)
+			if to, ok := t.texts[v]; ok {
+				pc = int(to)
+			} else {
+				pc = int(t.other)
+			}
+		case opClear:
+			x := &fn.aux[i.imm]
+			n := int(r[i.a+1])
+			if fuel, reserve, err = spend(ctx, gasSlots(n*x.cnt.slots()), fuel, reserve); err != nil {
+				break loop
+			}
+			if o := q[i.b]; o != nil {
+				at := r[i.a]
+				clear(o.n[uint32(at) : int(uint32(at))+n*x.cnt.n])
+				clear(o.p[at>>32 : int(at>>32)+n*x.cnt.p])
+			}
+		case opArrayPtr:
+			if r[i.a+1] < uint64(i.imm) {
+				err = ErrIndexOutOfRange
+				break loop
+			}
+			r[i.d], q[i.e] = r[i.a], q[i.b]
+
+		case opStrEq, opStrLt, opStrLe:
+			x, y := text(r[i.a:], q[i.c]), text(r[i.b:], q[i.e])
+			if i.op != opStrEq || len(x) == len(y) {
+				if fuel, reserve, err = spend(ctx, int64(min(len(x), len(y)))/bytesPerGas, fuel, reserve); err != nil {
+					break loop
+				}
+			}
+			switch i.op {
+			case opStrEq:
+				r[i.d] = b2u(x == y)
+			case opStrLt:
+				r[i.d] = b2u(x < y)
+			default:
+				r[i.d] = b2u(x <= y)
+			}
+		case opStrMin, opStrMax:
+			x, y := text(r[i.a:], q[i.c]), text(r[i.b:], q[i.e])
+			if fuel, reserve, err = spend(ctx, int64(min(len(x), len(y)))/bytesPerGas, fuel, reserve); err != nil {
+				break loop
+			}
+			n, p := i.a, i.c
+			if i.op == opStrMin && y < x || i.op == opStrMax && y > x {
+				n, p = i.b, i.e
+			}
+			r[i.d], r[i.d+1], q[uint16(i.imm)] = r[n], r[n+1], q[p]
+		case opStrCat:
+			x, y := text(r[i.a:], q[i.c]), text(r[i.b:], q[i.e])
+			size := int64(len(x) + len(y))
+			switch {
+			case len(y) == 0:
+				r[i.d], r[i.d+1], q[uint16(i.imm)] = r[i.a], r[i.a+1], q[i.c]
+			case len(x) == 0:
+				r[i.d], r[i.d+1], q[uint16(i.imm)] = r[i.b], r[i.b+1], q[i.e]
+			default:
+				if fuel, reserve, err = spend(ctx, size/bytesPerGas, fuel, reserve); err != nil {
+					break loop
+				}
+				if textBytes(size) > mem {
+					err = ErrOutOfMemory
+					break loop
+				}
+				var o *object
+				if o, mem, err = newText(x+y, mem); err != nil {
+					break loop
+				}
+				r[i.d], r[i.d+1], q[uint16(i.imm)] = 0, uint64(size), o
+			}
+		case opStrSub:
+			x := &fn.aux[i.imm]
+			h := x.args[0]
+			off, length := r[uint16(h.n)], r[uint16(h.n+1)]
+			lo, hi := uint64(0), length
+			if x.has[0] {
+				lo = r[uint16(x.args[1].n)]
+			}
+			if x.has[1] {
+				hi = r[uint16(x.args[2].n)]
+			}
+			if hi > length || lo > hi {
+				err = ErrIndexOutOfRange
+				break loop
+			}
+			r[i.d], r[i.d+1], q[i.e] = off+lo, hi-lo, q[uint16(h.p)]
+		case opStrNext:
+			at, v := r[i.a+2], text(r[i.a:], q[i.b])
+			if at >= uint64(len(v)) {
+				r[i.d], r[i.d+1], r[i.d+2] = 0, 0, 0
+				continue
+			}
+			c, size := utf8.DecodeRuneInString(v[at:])
+			r[i.d], r[i.d+1], r[i.d+2] = 1, at, uint64(int64(c))
+			r[i.a+2] = at + uint64(size)
+		case opStrConv:
+			if fuel, reserve, mem, err = convertText(ctx, i, r, q, fuel, reserve, mem); err != nil {
+				break loop
+			}
+
+		case opMapMake:
+			if objectBytes > mem {
+				err = ErrOutOfMemory
+				break loop
+			}
+			mem -= objectBytes
+			q[i.e] = &object{m: &hashmap{t: in.program.maps[i.imm]}}
+		case opMapGet:
+			x := &fn.aux[i.imm]
+			row := -1
+			o := q[i.c]
+			if o != nil {
+				if fuel, reserve, err = spend(ctx, o.m.t.keyGas(r[i.a:]), fuel, reserve); err != nil {
+					break loop
+				}
+				row, _ = o.m.find(r[i.a:], q[i.b:])
+			}
+			if row < 0 {
+				clear(r[i.d : int(i.d)+x.cnt.n])
+				clear(q[i.e : int(i.e)+x.cnt.p])
+			} else {
+				w, k := o.m.t.row(), o.m.t.key
+				copy(r[i.d:int(i.d)+x.cnt.n], o.m.n[row*w.n+k.n:])
+				copy(q[i.e:int(i.e)+x.cnt.p], o.m.p[row*w.p+k.p:])
+			}
+			if x.has[0] {
+				r[int(i.d)+x.cnt.n] = b2u(row >= 0)
+			}
+		case opMapSet:
+			o := q[i.c]
+			if o == nil {
+				err = ErrNilMap
+				break loop
+			}
+			if fuel, reserve, err = spend(ctx, o.m.t.keyGas(r[i.a:]), fuel, reserve); err != nil {
+				break loop
+			}
+			row, slot := o.m.find(r[i.a:], q[i.b:])
+			if row < 0 {
+				if capacity, moves := o.m.room(); capacity > 0 || moves > 0 {
+					cost := gasSlots((moves + capacity) * (o.m.t.row().slots() + 2))
+					if fuel, reserve, err = spend(ctx, cost, fuel, reserve); err != nil {
+						break loop
+					}
+					size := int64(capacity) * o.m.t.rowBytes()
+					if size > mem || capacity > math.MaxInt32/4 {
+						err = ErrOutOfMemory
+						break loop
+					}
+					mem -= size
+					o.m.rebuild(capacity)
+					_, slot = o.m.find(r[i.a:], q[i.b:])
+				}
+				row = o.m.add(r[i.a:], q[i.b:], slot)
+			}
+			o.m.set(row, r[i.d:], q[i.e:])
+		case opMapDel:
+			if o := q[i.c]; o != nil {
+				if fuel, reserve, err = spend(ctx, o.m.t.keyGas(r[i.a:]), fuel, reserve); err != nil {
+					break loop
+				}
+				if row, _ := o.m.find(r[i.a:], q[i.b:]); row >= 0 {
+					if fuel, reserve, err = spend(ctx, o.m.removeGas(), fuel, reserve); err != nil {
+						break loop
+					}
+					o.m.remove(row)
+				}
+			}
+		case opMapClear:
+			if o := q[i.c]; o != nil {
+				if fuel, reserve, err = spend(ctx, o.m.resetGas(), fuel, reserve); err != nil {
+					break loop
+				}
+				o.m.reset()
+			}
+		case opMapLen:
+			r[i.d] = 0
+			if o := q[i.c]; o != nil {
+				r[i.d] = uint64(o.m.live)
+			}
+		case opMapIter:
+			r[i.d], r[i.d+1], r[i.d+2], q[i.e] = 0, 0, 0, q[i.c]
+			if o := q[i.e]; o != nil {
+				r[i.d+2] = o.m.moved
+			}
+		case opMapNext:
+			x := &fn.aux[i.imm]
+			clear(r[i.d : int(i.d)+x.cnt.n])
+			clear(q[i.e : int(i.e)+x.cnt.p])
+			o := q[i.b]
+			if o == nil {
+				continue
+			}
+			row, skipped := o.m.after(r[i.a], int(r[i.a+1]), r[i.a+2])
+			if fuel, reserve, err = spend(ctx, int64(skipped)/slotsPerGas, fuel, reserve); err != nil {
+				break loop
+			}
+			if row < 0 {
+				continue
+			}
+			r[i.a], r[i.a+1], r[i.a+2] = o.m.seq[row], uint64(row+1), o.m.moved
+			w, k, v := o.m.t.row(), o.m.t.key, o.m.t.value
+			n, p := o.m.n[row*w.n:(row+1)*w.n], o.m.p[row*w.p:(row+1)*w.p]
+			to := layout{int(i.d) + 1, int(i.e)}
+			r[i.d] = 1
+			if x.has[0] {
+				copy(r[to.n:], n[:k.n])
+				copy(q[to.p:], p[:k.p])
+				to = to.plus(k)
+			}
+			if x.has[1] {
+				copy(r[to.n:to.n+v.n], n[k.n:])
+				copy(q[to.p:to.p+v.p], p[k.p:])
+			}
+
+		case opLog:
+			v := text(r[i.a:], q[i.b])
+			if fuel, reserve, err = spend(ctx, int64(len(v))/bytesPerGas, fuel, reserve); err != nil {
+				break loop
+			}
+			if in.Log != nil {
+				in.Log(v)
+			}
+		case opMath:
+			r[i.a] = mathTable[i.imm].run(r[i.a], r[i.a+1])
 		case opDense:
 			// out, w, b and in are four slices in a row.
 			s := r[i.a:]
@@ -638,12 +933,15 @@ loop:
 					err = errDenseShape
 					break loop
 				}
-				var in, w []uint64
+				var x, w []uint64
 				if nIn > 0 {
-					in = o[3].n[inAt : inAt+nIn]
+					x = o[3].n[inAt : inAt+nIn]
 					w = o[1].n[wAt : wAt+nOut*nIn]
 				}
-				dense(o[0].n[outAt:outAt+nOut], w, o[2].n[bAt:bAt+nOut], in)
+				dense(o[0].n[outAt:outAt+nOut], w, o[2].n[bAt:bAt+nOut], x)
+				if in.Dense != nil {
+					in.observe(s, o, o[0].n[outAt:outAt+nOut], x)
+				}
 			}
 		default:
 			err = fmt.Errorf("invalid instruction %d", i.op)
@@ -651,6 +949,10 @@ loop:
 		}
 	}
 	if err != nil {
+		// Blame the script, not a package that it called.
+		for top := len(m.calls) - 1; fn.library && top >= 0; top-- {
+			fn, pc = m.calls[top].fn, m.calls[top].pc
+		}
 		line := 0
 		if pc > 0 && pc <= len(fn.lines) {
 			line = int(fn.lines[pc-1])
@@ -663,7 +965,8 @@ loop:
 // fast runs instructions until one needs more than the current frame, or
 // fails. It returns the position of that instruction, which has had no effect.
 // The loop has few variables, so that they stay in registers.
-func fast(code []instr, pc int, r *[window]uint64, q *[window]*object, g *object, fuel int64) (int, int64) {
+func fast(fn *function, pc int, r *[window]uint64, q *[window]*object, g *object, fuel int64) (int, int64) {
+	code := fn.code
 	for {
 		i := &code[pc]
 		pc++
@@ -867,6 +1170,59 @@ func fast(code []instr, pc int, r *[window]uint64, q *[window]*object, g *object
 				return pc - 1, fuel
 			}
 			q[i.b].n[uint32(r[i.a])+uint32(r[i.c])*uint32(i.e)+uint32(i.imm)] = r[i.d]
+		case opScale:
+			x := &fn.aux[i.imm]
+			if r[i.a] >= uint64(x.n) {
+				return pc - 1, fuel
+			}
+			r[i.d] = r[i.a]*x.stride + r[i.b]
+		case opLdGi:
+			x := &fn.aux[i.imm]
+			if r[i.a] >= uint64(x.n) {
+				return pc - 1, fuel
+			}
+			r[i.d] = g.n[uint32(x.off)+uint32(r[i.a])*uint32(i.e)]
+		case opStGi:
+			x := &fn.aux[i.imm]
+			if r[i.a] >= uint64(x.n) {
+				return pc - 1, fuel
+			}
+			g.n[uint32(x.off)+uint32(r[i.a])*uint32(i.e)] = r[i.d]
+		case opLdFd:
+			r[i.d] = r[uint16(uint32(i.imm)+uint32(r[i.c]))]
+		case opStFd:
+			r[uint16(uint32(i.imm)+uint32(r[i.c]))] = r[i.d]
+		case opLdGd:
+			r[i.d] = g.n[uint32(i.imm)+uint32(r[i.c])]
+		case opStGd:
+			g.n[uint32(i.imm)+uint32(r[i.c])] = r[i.d]
+		case opLdPd:
+			o := q[i.b]
+			if o == nil {
+				return pc - 1, fuel
+			}
+			r[i.d] = o.n[uint32(r[i.a])+uint32(i.imm)+uint32(r[i.c])]
+		case opStPd:
+			o := q[i.b]
+			if o == nil {
+				return pc - 1, fuel
+			}
+			o.n[uint32(r[i.a])+uint32(i.imm)+uint32(r[i.c])] = r[i.d]
+		case opSwitch:
+			t := &fn.switches[i.imm]
+			v := r[i.a]
+			if at := v - t.low; at < uint64(len(t.dense)) {
+				pc = int(t.dense[at])
+			} else if to, ok := t.sparse[v]; ok {
+				pc = int(to)
+			} else {
+				pc = int(t.other)
+			}
+		case opStrIdx:
+			if r[i.c] >= r[i.a+1] {
+				return pc - 1, fuel
+			}
+			r[i.d] = uint64(q[i.b].s[r[i.a]+r[i.c]])
 		default:
 			return pc - 1, fuel
 		}
@@ -889,6 +1245,38 @@ func (fn *function) enter(r *[window]uint64, q *[window]*object) {
 	if fn.nils > 0 {
 		clear(q[fn.nilAt : fn.nilAt+fn.nils])
 	}
+	if len(fn.strs) > 0 {
+		copy(q[fn.strAt:fn.strAt+len(fn.strs)], fn.strs)
+	}
+}
+
+// observe shows a call of nn.Dense to the hook, and keeps what the hook changed
+// in the output.
+func (in *Instance) observe(s []uint64, o []*object, out, x []uint64) {
+	call := DenseCall{Weights: in.variable(o[1], s[3]), Biases: in.variable(o[2], s[6]),
+		In: make([]float32, len(x)), Out: make([]float32, len(out))}
+	for i, v := range x {
+		call.In[i] = f32(v)
+	}
+	for i, v := range out {
+		call.Out[i] = f32(v)
+	}
+	in.Dense(call)
+	for i, v := range call.Out[:len(out)] {
+		out[i] = uf32(v)
+	}
+}
+
+// variable names the constant table at a place in the globals.
+func (in *Instance) variable(o *object, off uint64) string {
+	if o == in.globals {
+		for _, t := range in.program.tables {
+			if t.at.packed() == off {
+				return t.name
+			}
+		}
+	}
+	return ""
 }
 
 var errDenseShape = fmt.Errorf("nn.Dense: lengths do not match, or out overlaps in")

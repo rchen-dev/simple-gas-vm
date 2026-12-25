@@ -22,8 +22,14 @@ var (
 	ErrIndexOutOfRange = errors.New("index out of range")
 	ErrDivisionByZero  = errors.New("division by zero")
 	ErrNegativeShift   = errors.New("negative shift count")
-	ErrNilPointer      = errors.New("nil pointer")
+	ErrNilPointer      = errors.New("nil pointer or function")
+	ErrNilMap          = errors.New("assignment to an entry of a nil map")
 )
+
+// Panic is the error of a script that calls panic.
+type Panic string
+
+func (p Panic) Error() string { return "panic: " + string(p) }
 
 // CompileError is a problem in a script's source.
 type CompileError struct {
@@ -62,6 +68,7 @@ type Env struct {
 	pkgs  map[string]*types.Package
 	hosts map[types.Object]int
 	funcs []hostEntry
+	libs  map[string]*library
 }
 
 type hostEntry struct {
@@ -72,15 +79,10 @@ type hostEntry struct {
 	arg  int32
 }
 
-// builtins are the packages that every script may import.
-var builtins = []struct {
-	path, source string
-	ops          map[string]hostEntry
-}{
-	{"gas", "package gas\nfunc Left() int", map[string]hostEntry{"Left": {op: opGasLeft}}},
-	{"math", "package math\nfunc Tanh(x float64) float64\nfunc Sqrt(x float64) float64\nfunc Abs(x float64) float64", map[string]hostEntry{
-		"Tanh": {op: opMath, arg: mathTanh}, "Sqrt": {op: opMath, arg: mathSqrt}, "Abs": {op: opMath, arg: mathAbs}}},
-	{"nn", "package nn\nfunc Dense(out, w, b, in []float32)", map[string]hostEntry{"Dense": {op: opDense}}},
+// library is a package that is written as a script.
+type library struct {
+	file *ast.File
+	info *types.Info
 }
 
 // sizes makes int 64 bits wide whatever machine compiles the script.
@@ -91,9 +93,22 @@ const goVersion = "go1.24"
 // New prepares an environment. It fails if a declared function has no
 // implementation, or the other way round.
 func New(packages ...Package) (*Env, error) {
-	e := &Env{files: token.NewFileSet(), pkgs: map[string]*types.Package{}, hosts: map[types.Object]int{}}
-	for _, b := range builtins {
+	e := &Env{files: token.NewFileSet(), pkgs: map[string]*types.Package{}, hosts: map[types.Object]int{}, libs: map[string]*library{}}
+	mathSource, mathOps := mathPackage()
+	for _, b := range []struct {
+		path, source string
+		ops          map[string]hostEntry
+	}{
+		{"gas", gasSource, map[string]hostEntry{"Left": {op: opGasLeft}, "Log": {op: opLog}}},
+		{"math", mathSource, mathOps},
+		{"nn", nnSource, map[string]hostEntry{"Dense": {op: opDense}}},
+	} {
 		if err := e.add(b.path, b.source, nil, b.ops); err != nil {
+			return nil, err
+		}
+	}
+	for _, l := range libraries {
+		if err := e.addLibrary(l.path, l.source); err != nil {
 			return nil, err
 		}
 	}
@@ -103,6 +118,29 @@ func New(packages ...Package) (*Env, error) {
 		}
 	}
 	return e, nil
+}
+
+func newInfo() *types.Info {
+	return &types.Info{
+		Types: map[ast.Expr]types.TypeAndValue{}, Defs: map[*ast.Ident]types.Object{}, Uses: map[*ast.Ident]types.Object{},
+		Implicits: map[ast.Node]types.Object{}, Selections: map[*ast.SelectorExpr]*types.Selection{}, Scopes: map[ast.Node]*types.Scope{},
+		Instances: map[*ast.Ident]types.Instance{}, FileVersions: map[*ast.File]string{},
+	}
+}
+
+func (e *Env) addLibrary(path, source string) error {
+	file, err := parser.ParseFile(e.files, path, source, parser.SkipObjectResolution)
+	if err != nil {
+		return err
+	}
+	info := newInfo()
+	conf := types.Config{Importer: e, Sizes: sizes, GoVersion: goVersion}
+	pkg, err := conf.Check(path, e.files, []*ast.File{file}, info)
+	if err != nil {
+		return err
+	}
+	e.pkgs[path], e.libs[path] = pkg, &library{file, info}
+	return nil
 }
 
 func (e *Env) add(path, source string, funcs map[string]HostFunc, ops map[string]hostEntry) error {
@@ -145,13 +183,12 @@ func (e *Env) add(path, source string, funcs map[string]HostFunc, ops map[string
 			return CompileError{pos, err.Error()}
 		}
 		obj := pkg.Scope().Lookup(name)
-		var results layout
-		l, err := layoutOf(obj.Type().(*types.Signature).Params())
+		_, err := layoutOf(obj.Type().(*types.Signature).Params())
 		if err == nil {
-			results, err = layoutOf(obj.Type().(*types.Signature).Results())
+			_, err = layoutOf(obj.Type().(*types.Signature).Results())
 		}
-		if err == nil && !ok && l.p+results.p > 0 {
-			err = errors.New("host functions cannot take or return slices and pointers yet")
+		if err == nil && !ok {
+			err = canCross(obj.Type().(*types.Signature))
 		}
 		if err != nil {
 			return CompileError{pos, err.Error()}
@@ -167,6 +204,35 @@ func (e *Env) add(path, source string, funcs map[string]HostFunc, ops map[string
 		}
 	}
 	e.pkgs[path] = pkg
+	return nil
+}
+
+// canCross reports an error if a host function cannot have a signature yet.
+func canCross(s *types.Signature) error {
+	var ok func(t types.Type) bool
+	ok = func(t types.Type) bool {
+		switch t := t.Underlying().(type) {
+		case *types.Basic:
+			return true
+		case *types.Struct:
+			for i := range t.NumFields() {
+				if !ok(t.Field(i).Type()) {
+					return false
+				}
+			}
+			return true
+		case *types.Array:
+			return ok(t.Elem())
+		}
+		return false
+	}
+	for _, list := range []*types.Tuple{s.Params(), s.Results()} {
+		for i := range list.Len() {
+			if t := list.At(i).Type(); !ok(t) {
+				return fmt.Errorf("host functions cannot take or return %s yet", t)
+			}
+		}
+	}
 	return nil
 }
 

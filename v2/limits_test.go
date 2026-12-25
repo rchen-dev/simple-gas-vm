@@ -47,6 +47,15 @@ func TestRunErrors(t *testing.T) {
 		{"func F(i int) int {\nreturn make([]int, 4)[i]\n}", ErrIndexOutOfRange, 3},
 		{"func F(i int) []int {\nreturn make([]int, 4)[i:]\n}\nfunc G(i int) int { return len(F(i)) }", ErrIndexOutOfRange, 3},
 		{"type p struct{ x int }\nfunc F() int {\nvar q *p\nreturn q.x\n}", ErrNilPointer, 5},
+		{"func F() {\nvar m map[int]int\nm[1] = 2\n}", ErrNilMap, 4},
+		{"func F() {\nvar f func()\nf()\n}", ErrNilPointer, 4},
+		{"func F() {\nm := map[int]int{}\nfor i := 0; ; i++ {\nm[i] = i\n}\n}", ErrOutOfMemory, 5},
+		{"func F() {\ns := \"abc\"\nfor {\ns += s\n}\n}", ErrOutOfMemory, 5},
+		{"func F(i int) {\ns := \"abc\"\n_ = s[i]\n}", ErrIndexOutOfRange, 4},
+		{"func F(i int) {\ns := \"abc\"\n_ = s[i:]\n}", ErrIndexOutOfRange, 4},
+		{"func F(i int) {\ns := make([]int, i)\n_ = [12]int(s)\n}", ErrIndexOutOfRange, 3},
+		{"import \"slices\"\nfunc F() int {\nvar s []int\nreturn slices.Min(s)\n}", Panic("slices.Min: empty list"), 5},
+		{"func F() {\npanic(\"a\" + \"b\")\n}", Panic("ab"), 3},
 		{"func F(i int) int {\nreturn 5 / (i - i)\n}", ErrDivisionByZero, 3},
 		{"func F(i int) int {\nreturn 5 << (i - 2*i)\n}", ErrNegativeShift, 3},
 	} {
@@ -119,7 +128,7 @@ func TestPrices(t *testing.T) {
 	for _, test := range []struct {
 		name        string
 		gas, memory int64
-	}{{"Arithmetic", 475, 0}, {"Structs", 104, 88}, {"Slices", 603, 1552}, {"Recursive", 6401, 0}, {"Tree", 2884, 2200}} {
+	}{{"Arithmetic", 475, 0}, {"Structs", 104, 120}, {"Slices", 603, 1680}, {"Recursive", 6401, 0}, {"Tree", 2884, 3000}} {
 		res, err := in.Run(context.Background(), test.name, 13, 6)
 		if err != nil || res.GasUsed != test.gas || res.MemoryUsed != test.memory {
 			t.Errorf("{%q, %d, %d}, %v", test.name, res.GasUsed, res.MemoryUsed, err)
@@ -141,7 +150,19 @@ func Copy() { copy(s, s[1:]) }
 func pass(b big) int { return b.a[1] }
 func Pass() int { return pass(x) }
 func Equal() bool { return x == y }
-func Zero() { x = big{} }`)
+func Zero() { x = big{} }
+func Clear() { clear(s) }
+func Key() int { m := map[[800]int]int{}; m[x.a] = 1; return len(m) }
+func Value() int { m := map[int]big{}; m[1] = x; return len(m) }
+func Get() int { m := map[int]big{}; b := m[1]; return b.a[0] }
+var text = string(make([]byte, 6400))
+func Text() string { return text + "a" }
+func EqualText() bool { return text == string(make([]byte, 6400)) }
+func Bytes() int { return len([]byte(text)) }
+func KeyText() int { m := map[string]int{}; return m[text] }
+func Choose() int { switch text { case "a": return 1; case "b": return 2; case "c": return 3 }; return 0 }
+func Capture() func() int { b := x; return func() int { return b.a[1] } }
+func Closure() int { return Capture()() }`)
 	for name := range in.program.entries {
 		var args []any
 		if name == "Make" {
@@ -155,7 +176,7 @@ func Zero() { x = big{} }`)
 }
 
 func TestCancel(t *testing.T) {
-	in := instance(t, Limits{Gas: 1 << 50}, "func F() { for { } }")
+	in := instance(t, Limits{Gas: 1 << 50, Memory: 1000}, "func F() { for { } }")
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
 	start := time.Now()
@@ -170,7 +191,7 @@ func TestCancel(t *testing.T) {
 func TestHost(t *testing.T) {
 	failure := errors.New("no")
 	var seen []int64
-	in := instance(t, Limits{Gas: 1000}, `
+	in := instance(t, Limits{Gas: 1000, Memory: 1000}, `
 import ("game"; "gas")
 func Sum() int32 { return game.Add(2, game.Pos{3, 4}).Y }
 func Left() int { a := gas.Left(); game.Free(); return a - gas.Left() }
@@ -266,26 +287,20 @@ func TestRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 	for source, want := range map[string]string{
-		"func F() { go F() }":                       "go is not available",
-		"func F() { defer F() }":                    "defer is not available",
-		"func F(c chan int) {}":                     "channels are not available",
-		"func F() { recover() }":                    "recover is not available",
-		"func F(x any) {}":                          "interfaces are not available",
-		"func F() error { return nil }":             "interfaces are not available",
-		"type T interface{ M() }":                   "interfaces are not available",
-		"func F[T int](x T) {}":                     "generic functions",
-		"type T[P int] struct{ x P }":               "generic types",
-		"import \"os\"\nvar _ = os.Args":            "\"os\" is not available",
-		"func F() complex128 { return 1i }":         "complex128 is not available",
-		"func F() { x := map[int]int{}; _ = x }":    "maps are not supported yet",
-		"func F() string { return \"a\" }":          "strings are not supported yet",
-		"func F() { f := func() {}; f() }":          "function literals are not supported yet",
-		"func G() {}\nvar f = G\nfunc F() { f() }":  "function values are not supported yet",
-		"func F() int { return 1.5 }":               "cannot use 1.5",
-		"var a [1 << 40]int":                        "too large",
-		"func F() { var a [1 << 40]int; a[1] = 1 }": "too large",
-		"func F(p *[1 << 40]int) { p[1] = 1 }":      "too large",
-		"func F() { panic(1) }":                     "available in scripts",
+		"type T[P int] struct{ x P }":                               "declaring generic",
+		"type T interface{ M() }":                                   "interfaces",
+		"func F() error { return nil }":                             "interfaces",
+		"var x map[string]error":                                    "interfaces",
+		"func F() { var c complex128; _ = c }":                      "complex numbers",
+		"import \"os\"\nvar _ = os.Args":                            "\"os\" is not available",
+		"import \"unsafe\"\nvar x = unsafe.Sizeof(1)":               "not available",
+		"func F() int { return 1.5 }":                               "cannot use 1.5",
+		"var a [1 << 40]int":                                        "too large",
+		"var a = [1 << 27]int{}\nvar b = [1 << 27]int{}":            "too large",
+		"func F() { var a [1 << 40]int; a[1] = 1 }":                 "too large",
+		"func F(p *[1 << 40]int) { p[1] = 1 }":                      "too large",
+		"func F() { panic(1) }":                                     "panic takes a string",
+		"func F() { m := map[[5000]int]int{}; m[[5000]int{}] = 1 }": "too large",
 	} {
 		_, err := env.Compile("bot.go", "package bot\n"+source)
 		if err == nil || !strings.Contains(err.Error(), want) {

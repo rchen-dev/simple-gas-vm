@@ -50,11 +50,27 @@ type placer struct {
 	at       map[ssa.Value]layout // slots of values and of frame variables
 	index    map[ssa.Instruction]int
 	size     layout
+	// closureAt is the reference slot where a closure finds its variables.
+	closureAt int
+	chains    map[*ssa.BasicBlock]*chain
+	inChain   map[*ssa.BasicBlock]bool // blocks that are part of a chain before them
 }
+
+// chain is a row of blocks that compare the same value with constants. It
+// becomes one switch instruction.
+type chain struct {
+	value ssa.Value
+	cases []*ssa.Const
+	from  []*ssa.BasicBlock // whose first successor is the target
+}
+
+// minChain is how many constants make a chain worth it.
+const minChain = 3
 
 func place(fn *ssa.Function, l layouts) *placer {
 	p := &placer{fn: fn, lay: l, mode: map[ssa.Value]mode{}, parts: map[ssa.Value]part{},
-		variadic: map[ssa.Value]*ssa.Alloc{}, at: map[ssa.Value]layout{}, index: map[ssa.Instruction]int{}}
+		variadic: map[ssa.Value]*ssa.Alloc{}, at: map[ssa.Value]layout{}, index: map[ssa.Instruction]int{},
+		closureAt: -1, chains: map[*ssa.BasicBlock]*chain{}, inChain: map[*ssa.BasicBlock]bool{}}
 	for _, b := range fn.Blocks {
 		for i, in := range b.Instrs {
 			p.index[in] = i
@@ -198,7 +214,9 @@ func (p *placer) classify() {
 			case *ssa.Call:
 				// len and cap are parts of the slice.
 				if b, ok := in.Call.Value.(*ssa.Builtin); ok && (b.Name() == "len" || b.Name() == "cap") {
-					if _, ok := in.Call.Args[0].Type().Underlying().(*types.Slice); ok {
+					t := in.Call.Args[0].Type().Underlying()
+					_, isSlice := t.(*types.Slice)
+					if _, isText := t.(*types.Basic); isSlice || isText {
 						off := layout{1, 0}
 						if b.Name() == "cap" {
 							off.n = 2
@@ -207,6 +225,10 @@ func (p *placer) classify() {
 						p.parts[in] = part{in.Call.Args[0], off}
 					}
 				}
+			case *ssa.MakeInterface:
+				// Only panic may use these.
+				p.mode[in] = isPart
+				p.parts[in] = part{in.X, layout{}}
 			case *ssa.BinOp:
 				if i+1 < len(b.Instrs) && len(users(in.Referrers())) == 1 && branchOp(in) {
 					if f, ok := b.Instrs[i+1].(*ssa.If); ok && f.Cond == in {
@@ -215,6 +237,9 @@ func (p *placer) classify() {
 				}
 			}
 		}
+	}
+	for _, b := range p.fn.Blocks {
+		p.findChain(b)
 	}
 	// Loads come last, because they need to know where their value is used.
 	for _, b := range p.fn.Blocks {
@@ -225,6 +250,70 @@ func (p *placer) classify() {
 					p.parts[u] = part{a, off}
 				}
 			}
+		}
+	}
+}
+
+// test returns the value and constant that the last two instructions of a block
+// compare to choose the next block.
+func test(b *ssa.BasicBlock) (ssa.Value, *ssa.Const, *ssa.BinOp) {
+	n := len(b.Instrs)
+	if n < 2 {
+		return nil, nil, nil
+	}
+	f, ok := b.Instrs[n-1].(*ssa.If)
+	if !ok {
+		return nil, nil, nil
+	}
+	cmp, ok := b.Instrs[n-2].(*ssa.BinOp)
+	if !ok || f.Cond != cmp || cmp.Op != token.EQL || len(users(cmp.Referrers())) != 1 {
+		return nil, nil, nil
+	}
+	t, ok := cmp.X.Type().Underlying().(*types.Basic)
+	if !ok || t.Info()&(types.IsInteger|types.IsString) == 0 {
+		return nil, nil, nil
+	}
+	x, y := cmp.X, cmp.Y
+	if _, ok := x.(*ssa.Const); ok {
+		x, y = y, x
+	}
+	c, ok := y.(*ssa.Const)
+	if _, both := x.(*ssa.Const); !ok || both {
+		return nil, nil, nil
+	}
+	return x, c, cmp
+}
+
+// continues reports whether a block only goes on with a chain for x.
+func continues(b *ssa.BasicBlock, x ssa.Value) bool {
+	y, _, _ := test(b)
+	return y != nil && y == x && len(b.Instrs) == 2 && len(b.Preds) == 1 && b.Preds[0].Succs[1] == b && b.Preds[0].Succs[0] != b
+}
+
+func (p *placer) findChain(b *ssa.BasicBlock) {
+	x, _, _ := test(b)
+	if x == nil {
+		return
+	}
+	if len(b.Preds) == 1 && continues(b, x) {
+		if y, _, _ := test(b.Preds[0]); y == x {
+			return // the chain starts earlier
+		}
+	}
+	c := &chain{value: x}
+	var tests []*ssa.BinOp
+	for at := b; len(tests) == 0 || at != b && continues(at, x); at = at.Succs[1] {
+		_, k, cmp := test(at)
+		c.cases, c.from, tests = append(c.cases, k), append(c.from, at), append(tests, cmp)
+	}
+	if len(c.cases) < minChain {
+		return
+	}
+	p.chains[b] = c
+	for i, cmp := range tests {
+		p.mode[cmp] = inBranch
+		if i > 0 {
+			p.inChain[c.from[i]] = true
 		}
 	}
 }
@@ -418,6 +507,9 @@ func (p *placer) assign() {
 	for _, v := range p.fn.Params {
 		define(v, 0, -1)
 	}
+	for _, v := range p.fn.FreeVars {
+		define(v, 0, -1)
+	}
 	for _, b := range p.fn.Blocks {
 		for i, in := range b.Instrs {
 			v, ok := in.(ssa.Value)
@@ -573,6 +665,10 @@ func (p *placer) assign() {
 			slots[class[n]] = p.size
 		}
 		p.size = p.size.plus(p.lay.of(v.Type()))
+	}
+	if len(p.fn.FreeVars) > 0 {
+		p.closureAt = p.size.p
+		p.size.p++
 	}
 	for i, d := range defs {
 		at, ok := slots[class[i]]

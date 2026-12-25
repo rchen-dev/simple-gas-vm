@@ -39,31 +39,48 @@ func (e *Env) Compile(filename, source string) (prog *Program, err error) {
 	if pos, message := checkTypes(file); message != "" {
 		return nil, CompileError{files.Position(pos), message}
 	}
-	info := &types.Info{
-		Types: map[ast.Expr]types.TypeAndValue{}, Defs: map[*ast.Ident]types.Object{}, Uses: map[*ast.Ident]types.Object{},
-		Implicits: map[ast.Node]types.Object{}, Selections: map[*ast.SelectorExpr]*types.Selection{}, Scopes: map[ast.Node]*types.Scope{},
-		Instances: map[*ast.Ident]types.Instance{}, FileVersions: map[*ast.File]string{},
-	}
+	info := newInfo()
 	conf := types.Config{Importer: e, Sizes: sizes, GoVersion: goVersion}
 	pkg, err := conf.Check(file.Name.Name, files, []*ast.File{file}, info)
 	if err != nil {
 		return nil, err
 	}
 
-	build := ssa.NewProgram(files, ssa.InstantiateGenerics)
-	for _, imported := range e.pkgs {
-		build.CreatePackage(imported, nil, nil, true)
+	if pos, message := checkUses(file, info); message != "" {
+		return nil, CompileError{files.Position(pos), message}
 	}
+
+	c := &compiler{env: e, files: files, layouts: layouts{}, ids: map[*ssa.Function]int{}, wrappers: map[int]int{},
+		globals: map[*ssa.Global]layout{}, mapTypes: map[types.Type]int32{}, prog: &Program{env: e, entries: map[string]entry{}}}
+	tables := c.constTables(info)
+
+	build := ssa.NewProgram(files, ssa.InstantiateGenerics)
+	imported := map[*types.Package]bool{}
+	var add func(p *types.Package)
+	add = func(p *types.Package) {
+		for _, i := range p.Imports() {
+			if imported[i] {
+				continue
+			}
+			imported[i] = true
+			add(i)
+			if l := e.libs[i.Path()]; l != nil {
+				build.CreatePackage(i, []*ast.File{l.file}, l.info, true).Build()
+			} else {
+				build.CreatePackage(i, nil, nil, true)
+			}
+		}
+	}
+	add(pkg)
 	main := build.CreatePackage(pkg, []*ast.File{file}, info, false)
 	main.Build()
-
-	c := &compiler{env: e, files: files, main: main, layouts: layouts{}, ids: map[*ssa.Function]int{},
-		globals: map[*ssa.Global]layout{}, prog: &Program{env: e, entries: map[string]entry{}}}
+	c.main = main
 	for _, name := range pkg.Scope().Names() {
 		if g, ok := main.Members[name].(*ssa.Global); ok {
 			c.global(g)
 		}
 	}
+	c.placeTables(tables)
 	c.prog.init = c.function(main.Func("init"))
 	for _, decl := range file.Decls {
 		if fn, ok := decl.(*ast.FuncDecl); ok {
@@ -78,7 +95,9 @@ func (e *Env) Compile(filename, source string) (prog *Program, err error) {
 		}
 	}
 	for i := 0; i < len(c.todo); i++ { // compiling finds more functions
-		*c.prog.funcs[i] = *c.compile(c.todo[i])
+		if c.todo[i] != nil {
+			*c.prog.funcs[i] = *c.compile(c.todo[i])
+		}
 	}
 	return c.prog, nil
 }
@@ -126,6 +145,8 @@ func kindOf(b *types.Basic) int32 {
 		return kFloat64
 	case types.Bool, types.UntypedBool:
 		return kBool
+	case types.String, types.UntypedString:
+		return kString
 	}
 	return -1
 }
@@ -144,7 +165,14 @@ type compiler struct {
 	ids     map[*ssa.Function]int
 	todo    []*ssa.Function
 	globals map[*ssa.Global]layout
+	// wrappers are the functions that stand for host functions used as values.
+	wrappers map[int]int
+	mapTypes map[types.Type]int32
+	// tableSlots is the size of all constant tables so far.
+	tableSlots int
 }
+
+func (c *compiler) fail(pos token.Pos, message string) { panic(failure{pos, message}) }
 
 func (c *compiler) global(g *ssa.Global) layout {
 	if at, ok := c.globals[g]; ok {
@@ -190,9 +218,12 @@ type emitter struct {
 	src    *ssa.Function
 	out    *function
 	pos    token.Pos
-	consts map[uint64]int
+	consts map[string]int // runs of numbers, by content
+	texts  map[string]int
+	// strings and nils are the final counts, known after the first pass.
+	strings int
 	// The frame holds, in this order, the slots given out by the placer,
-	// constants or nils, scratch slots, and the arguments of calls. The sizes
+	// constants, scratch slots, and the arguments of calls. The sizes
 	// of the last three are only known after a first pass over the function.
 	scratch, maxScratch, maxArgs layout
 	scratchAt, argsAt            layout
@@ -201,11 +232,17 @@ type emitter struct {
 	stubs                        []stub
 }
 
-type fixup struct{ at, block int }
+// A fixup or a stub is a jump to a block whose position is not known yet. set
+// is for the entries of a switch.
+type fixup struct {
+	at, block int
+	set       func(pc int)
+}
 
 type stub struct {
 	jump     int
 	from, to *ssa.BasicBlock
+	set      func(pc int)
 }
 
 func (c *compiler) compile(fn *ssa.Function) *function {
@@ -223,8 +260,16 @@ func (c *compiler) compile(fn *ssa.Function) *function {
 				pos = fn.Pos()
 			}
 			if v, ok := in.(ssa.Value); ok {
-				if _, isRange := in.(*ssa.Range); isRange {
-					panic(failure{pos, "range over this type is not supported yet"})
+				if m, ok := in.(*ssa.MakeInterface); ok {
+					for _, r := range users(m.Referrers()) {
+						if _, ok := r.(*ssa.Panic); !ok {
+							panic(failure{pos, missing("interfaces")})
+						}
+					}
+					if b, ok := m.X.Type().Underlying().(*types.Basic); !ok || b.Info()&types.IsString == 0 {
+						panic(failure{pos, "panic takes a string in scripts"})
+					}
+					continue
 				}
 				c.layout(v.Type(), pos)
 				if ptr, ok := v.Type().Underlying().(*types.Pointer); ok {
@@ -236,37 +281,34 @@ func (c *compiler) compile(fn *ssa.Function) *function {
 					continue
 				}
 				switch (*o).(type) {
-				case *ssa.Builtin:
-				case *ssa.Function:
-					if call, ok := in.(*ssa.Call); !ok || call.Call.Value != *o {
-						panic(failure{pos, "function values are not supported yet"})
-					}
+				case *ssa.Builtin, *ssa.MakeInterface:
 				default:
 					c.layout((*o).Type(), pos)
 				}
 			}
 		}
 	}
-	e := &emitter{compiler: c, placer: place(fn, c.layouts), src: fn, consts: map[uint64]int{}}
+	e := &emitter{compiler: c, placer: place(fn, c.layouts), src: fn, consts: map[string]int{}, texts: map[string]int{}}
 	e.out = &function{name: fn.Name()}
 	e.pass()
-	n, p := len(e.out.consts), e.out.nils
-	e.out = &function{name: fn.Name(), consts: e.out.consts, nils: p}
-	e.scratchAt = e.size.plus(layout{n, p})
+	n, p, t := len(e.out.consts), e.out.nils, len(e.out.strs)
+	e.strings = t
+	e.out = &function{name: fn.Name(), consts: e.out.consts, nils: p, strs: e.out.strs, closureAt: e.closureAt, library: c.isLibrary(fn)}
+	e.scratchAt = e.size.plus(layout{n, t + p})
 	e.argsAt = e.scratchAt.plus(e.maxScratch)
-	e.out.constAt, e.out.nilAt = e.size.n, e.size.p
+	e.out.constAt, e.out.strAt, e.out.nilAt = e.size.n, e.size.p, e.size.p+t
 	e.out.frame = e.argsAt.plus(e.maxArgs)
 	if e.out.frame.n >= window || e.out.frame.p >= window {
 		panic(failure{fn.Pos(), "function is too large"})
 	}
 	e.pass()
-	if len(e.out.consts) != n || e.out.nils != p {
+	if len(e.out.consts) != n || e.out.nils != p || len(e.out.strs) != t {
 		panic("gasvm: passes differ")
 	}
 	return e.out
 }
 
-func (e *emitter) fail(format string, args ...any) {
+func (e *emitter) failf(format string, args ...any) {
 	pos := e.pos
 	if !pos.IsValid() {
 		pos = e.src.Pos()
@@ -276,7 +318,11 @@ func (e *emitter) fail(format string, args ...any) {
 
 func (e *emitter) emit(i instr) int {
 	e.out.code = append(e.out.code, i)
-	e.out.lines = append(e.out.lines, int32(e.files.Position(e.pos).Line))
+	line := 0
+	if !e.out.library {
+		line = e.files.Position(e.pos).Line
+	}
+	e.out.lines = append(e.out.lines, int32(line))
 	return len(e.out.code) - 1
 }
 
@@ -298,14 +344,37 @@ func (e *emitter) args(l layout) layout {
 	return e.argsAt
 }
 
-func (e *emitter) constant(v uint64) int {
-	i, ok := e.consts[v]
+func (e *emitter) constant(v uint64) int { return e.run(v) }
+
+// run returns slots that hold the given numbers in a row.
+func (e *emitter) run(values ...uint64) int {
+	key := fmt.Sprint(values)
+	i, ok := e.consts[key]
 	if !ok {
 		i = len(e.out.consts)
-		e.consts[v] = i
-		e.out.consts = append(e.out.consts, v)
+		e.consts[key] = i
+		e.out.consts = append(e.out.consts, values...)
 	}
 	return e.size.n + i
+}
+
+// nil returns reference slots that hold n nils.
+func (e *emitter) nil(n int) int {
+	e.out.nils = max(e.out.nils, n)
+	return e.size.p + e.strings
+}
+
+func (e *emitter) text(v string) layout {
+	if v == "" {
+		return layout{e.run(0, 0), e.nil(1)}
+	}
+	i, ok := e.texts[v]
+	if !ok {
+		i = len(e.out.strs)
+		e.texts[v] = i
+		e.out.strs = append(e.out.strs, &object{s: v})
+	}
+	return layout{e.run(0, uint64(len(v))), e.size.p + i}
 }
 
 // s narrows a slot. The first pass may produce numbers that do not fit. The
@@ -316,6 +385,8 @@ func (e *emitter) val(v ssa.Value) layout {
 	switch v := v.(type) {
 	case *ssa.Const:
 		return e.constValue(v)
+	case *ssa.Function:
+		return layout{e.constant(uint64(e.callee(v) + 1)), e.nil(1)}
 	case *ssa.Global:
 		at := e.temp(layout{1, 1})
 		e.lea(e.address(v), at)
@@ -336,40 +407,47 @@ func (e *emitter) val(v ssa.Value) layout {
 	return e.at[v]
 }
 
+// maxZeros is the longest row of zeros that is kept with the constants.
+const maxZeros = 16
+
 func (e *emitter) constValue(c *ssa.Const) layout {
-	l := e.layouts.of(c.Type())
 	if c.Value == nil {
 		// The zero value of any type.
-		if l.p > e.out.nils {
-			e.out.nils = l.p
-		}
-		at := layout{0, e.size.p}
-		switch {
-		case l.n == 1:
-			at.n = e.constant(0)
-		case l.n > 1:
+		l := e.layouts.of(c.Type())
+		at := layout{0, e.nil(l.p)}
+		if l.n > maxZeros {
 			at.n = e.temp(layout{l.n, 0}).n
 			e.emit(instr{op: opZero, d: s(at.n), a: s(l.n)})
+		} else if l.n > 0 {
+			at.n = e.run(make([]uint64, l.n)...)
 		}
 		return at
 	}
 	b := c.Type().Underlying().(*types.Basic)
-	var v uint64
+	if kindOf(b) == kString {
+		return e.text(constant.StringVal(c.Value))
+	}
+	return layout{e.constant(constBits(c.Value, b)), 0}
+}
+
+// constBits is the slot of a constant number or bool.
+func constBits(v constant.Value, b *types.Basic) uint64 {
 	switch kind := kindOf(b); kind {
 	case kBool:
-		v = b2u(constant.BoolVal(c.Value))
+		return b2u(constant.BoolVal(v))
 	case kFloat32:
-		f, _ := constant.Float32Val(c.Value)
-		v = uf32(f)
+		f, _ := constant.Float32Val(v)
+		return uf32(f)
 	case kFloat64:
-		f, _ := constant.Float64Val(c.Value)
-		v = uf64(f)
+		f, _ := constant.Float64Val(v)
+		return uf64(f)
 	case kUint8, kUint16, kUint32, kUint64:
-		v = c.Uint64()
+		u, _ := constant.Uint64Val(constant.ToInt(v))
+		return u
 	default:
-		v = uint64(c.Int64())
+		i, _ := constant.Int64Val(constant.ToInt(v))
+		return uint64(i)
 	}
-	return layout{e.constant(v), 0}
 }
 
 // Addresses.
@@ -430,7 +508,7 @@ func (e *emitter) indexAddress(v *ssa.IndexAddr) address {
 	if c, ok := v.Index.(*ssa.Const); ok && a.base != baseSlice {
 		i := c.Int64()
 		if i < 0 || i >= n {
-			e.fail("index %d is out of range", i)
+			e.failf("index %d is out of range", i)
 		}
 		a.off = a.off.plus(elem.times(int(i)))
 		return a
@@ -499,7 +577,8 @@ func (e *emitter) transfer(a address, reg, cnt layout, store bool) {
 		}
 		return load
 	}
-	small := cnt == layout{1, 0} && a.scaled < 0
+	one := cnt == layout{1, 0}
+	small := one && a.scaled < 0
 	i := instr{d: s(reg.n), e: s(reg.p), a: s(a.at.n), b: s(a.at.p)}
 	switch a.base {
 	case baseFrame:
@@ -516,6 +595,10 @@ func (e *emitter) transfer(a address, reg, cnt layout, store bool) {
 			return
 		}
 		a = e.scale(a)
+		if one {
+			i.op, i.c, i.imm = pick(opLdFd), s(a.scaled), int32(a.at.n+a.off.n)
+			break
+		}
 		i.op, i.c, i.imm = pick(opLdFN), s(a.scaled), e.aux(aux{cnt: cnt, args: [5]layout{a.at.plus(a.off)}})
 	case baseGlobal:
 		if small && a.index == nil {
@@ -527,6 +610,10 @@ func (e *emitter) transfer(a address, reg, cnt layout, store bool) {
 			return
 		}
 		a = e.scale(a)
+		if one {
+			i.op, i.c, i.imm = pick(opLdGd), s(e.scaledOrZero(a)), int32(a.off.n)
+			break
+		}
 		i.op, i.c, i.imm = pick(opLdGN), s(e.scaledOrZero(a)), e.aux(aux{cnt: cnt, off: a.off.packed()})
 	case basePointer:
 		if small && a.index == nil {
@@ -534,6 +621,10 @@ func (e *emitter) transfer(a address, reg, cnt layout, store bool) {
 			break
 		}
 		a = e.scale(a)
+		if one {
+			i.op, i.c, i.imm = pick(opLdPd), s(e.scaledOrZero(a)), int32(a.off.n)
+			break
+		}
 		i.op, i.c, i.imm = pick(opLdPN), s(e.scaledOrZero(a)), e.aux(aux{cnt: cnt, off: a.off.packed()})
 	case baseSlice:
 		i.c = s(e.val(a.index).n)
@@ -617,7 +708,31 @@ func (e *emitter) gas(in ssa.Instruction) int64 {
 	case *ssa.UnOp:
 		return 1 + gasSlots(e.layouts.of(in.Type()).slots())
 	case *ssa.BinOp:
+		if in.Op == token.ADD && isText(in.Type()) {
+			return gasAlloc
+		}
 		return 1 + gasSlots(e.layouts.of(in.X.Type()).slots())
+	case *ssa.Convert:
+		if _, ok := conversion(in); ok {
+			return gasAlloc
+		}
+		return 1
+	case *ssa.MakeInterface:
+		return 0
+	case *ssa.MakeClosure:
+		n := 0
+		for _, b := range in.Bindings {
+			n += e.layouts.of(b.Type()).slots()
+		}
+		return gasAlloc + gasSlots(n)
+	case *ssa.MakeMap:
+		return gasAlloc
+	case *ssa.Lookup:
+		return gasMap + gasSlots(e.layouts.of(in.Index.Type()).slots()+e.layouts.of(in.Type()).slots())
+	case *ssa.MapUpdate:
+		return gasMap + gasSlots(e.layouts.of(in.Key.Type()).slots()+e.layouts.of(in.Value.Type()).slots())
+	case *ssa.Next:
+		return 1 + gasSlots(e.layouts.of(in.Type()).slots())
 	case *ssa.Index:
 		return 1 + gasSlots(e.layouts.of(in.X.Type()).slots())
 	case *ssa.Alloc:
@@ -646,6 +761,8 @@ func (e *emitter) gas(in ssa.Instruction) int64 {
 				return 0
 			case "append":
 				return gasAppend
+			case "delete":
+				return gasMap + gasSlots(n)
 			}
 			return 1
 		case *ssa.Function:
@@ -653,8 +770,8 @@ func (e *emitter) gas(in ssa.Instruction) int64 {
 				return 0
 			}
 			if id, ok := e.env.hosts[f.Object()]; ok {
-				if e.env.funcs[id].op != opInvalid {
-					return 1
+				if h := e.env.funcs[id]; h.op != opInvalid {
+					return h.gas
 				}
 				return gasSlots(n) // the host's price comes on top
 			}
@@ -666,7 +783,18 @@ func (e *emitter) gas(in ssa.Instruction) int64 {
 
 // isInit recognises the calls that set up imported packages.
 func (e *emitter) isInit(f *ssa.Function) bool {
-	return f.Pkg != e.main && f.Name() == "init" && f.Object() == nil
+	return f.Pkg != e.main && f.Pkg != nil && f.Name() == "init" && f.Object() == nil
+}
+
+// isLibrary reports whether a function belongs to one of our packages.
+func (c *compiler) isLibrary(f *ssa.Function) bool {
+	for f.Parent() != nil {
+		f = f.Parent()
+	}
+	if o := f.Origin(); o != nil {
+		f = o
+	}
+	return f.Pkg != nil && f.Pkg != c.main
 }
 
 // observes reports whether gas must be exact after an instruction. All gas up
@@ -676,8 +804,13 @@ func (e *emitter) observes(in ssa.Instruction) bool {
 	if !ok {
 		return false
 	}
-	f, ok := call.Call.Value.(*ssa.Function)
-	return ok && !e.isInit(f)
+	switch f := call.Call.Value.(type) {
+	case *ssa.Builtin:
+		return false
+	case *ssa.Function:
+		return !e.isInit(f)
+	}
+	return true
 }
 
 func (e *emitter) charge(instrs []ssa.Instruction) {
@@ -700,8 +833,23 @@ func (e *emitter) charge(instrs []ssa.Instruction) {
 func (e *emitter) pass() {
 	e.starts = make([]int, len(e.src.Blocks))
 	e.fixups, e.stubs = nil, nil
+	e.scratch = layout{}
+	for _, v := range e.src.FreeVars {
+		// The captured variables follow each other in the closure's object.
+		var off layout
+		for _, w := range e.src.FreeVars {
+			if w == v {
+				break
+			}
+			off = off.plus(e.layouts.of(w.Type()))
+		}
+		e.transfer(address{base: basePointer, at: layout{e.constant(0), e.closureAt}, off: off, scaled: -1}, e.at[v], e.layouts.of(v.Type()), false)
+	}
 	for i, b := range e.src.Blocks {
 		e.starts[i] = len(e.out.code)
+		if e.inChain[b] {
+			continue
+		}
 		var next *ssa.BasicBlock
 		if i+1 < len(e.src.Blocks) {
 			next = e.src.Blocks[i+1]
@@ -710,12 +858,20 @@ func (e *emitter) pass() {
 	}
 	for i := 0; i < len(e.stubs); i++ {
 		st := e.stubs[i]
-		e.out.code[st.jump].imm = int32(len(e.out.code))
+		if st.set != nil {
+			st.set(len(e.out.code))
+		} else {
+			e.out.code[st.jump].imm = int32(len(e.out.code))
+		}
 		e.scratch = layout{}
 		e.edge(st.from, st.to)
 		e.jump(instr{op: opJmp}, st.to)
 	}
 	for _, f := range e.fixups {
+		if f.set != nil {
+			f.set(e.starts[f.block])
+			continue
+		}
 		// Charge for the target block in the jump.
 		target := e.starts[f.block]
 		in := &e.out.code[f.at]
@@ -728,7 +884,7 @@ func (e *emitter) pass() {
 }
 
 func (e *emitter) jump(i instr, to *ssa.BasicBlock) {
-	e.fixups = append(e.fixups, fixup{e.emit(i), to.Index})
+	e.fixups = append(e.fixups, fixup{at: e.emit(i), block: to.Index})
 }
 
 func hasPhis(b *ssa.BasicBlock) bool {
@@ -784,7 +940,15 @@ func (e *emitter) block(b, next *ssa.BasicBlock) {
 			e.jump(instr{op: opJmp}, to)
 			return
 		case *ssa.If:
-			e.branch(in, b, next)
+			if c := e.chains[b]; c != nil {
+				e.choose(c)
+			} else {
+				e.branch(in, b, next)
+			}
+			return
+		case *ssa.Panic:
+			at := e.val(in.X)
+			e.emit(instr{op: opPanic, a: s(at.n), b: s(at.p)})
 			return
 		case *ssa.Return:
 			var dst, src, cnt []layout
@@ -819,6 +983,78 @@ func (e *emitter) isLoopTest(b *ssa.BasicBlock) bool {
 		}
 	}
 	return n <= 4
+}
+
+// choose emits a switch instruction for a chain.
+func (e *emitter) choose(c *chain) {
+	e.out.switches = append(e.out.switches, switchTable{})
+	id := len(e.out.switches) - 1
+	out := e.out
+	target := func(from, to *ssa.BasicBlock, set func(pc int)) {
+		if hasPhis(to) {
+			e.stubs = append(e.stubs, stub{from: from, to: to, set: set})
+		} else {
+			e.fixups = append(e.fixups, fixup{block: to.Index, set: set})
+		}
+	}
+	last := c.from[len(c.from)-1]
+	at := e.val(c.value)
+	if isText(c.value.Type()) {
+		texts := map[string]int32{}
+		out.switches[id].texts = texts
+		for i, k := range c.cases {
+			v := constant.StringVal(k.Value)
+			if _, seen := texts[v]; !seen {
+				texts[v] = 0
+				target(c.from[i], c.from[i].Succs[0], func(pc int) { texts[v] = int32(pc) })
+			}
+		}
+		target(last, last.Succs[1], func(pc int) { out.switches[id].other = int32(pc) })
+		e.emit(instr{op: opSwitchStr, a: s(at.n), b: s(at.p), imm: int32(id)})
+		return
+	}
+	b := c.value.Type().Underlying().(*types.Basic)
+	values := make([]uint64, len(c.cases))
+	for i, k := range c.cases {
+		values[i] = constBits(k.Value, b)
+	}
+	// Flipping the sign bit gives signed numbers the order of unsigned ones.
+	const flip = 1 << 63
+	low, high := values[0]^flip, values[0]^flip
+	for _, v := range values {
+		low, high = min(low, v^flip), max(high, v^flip)
+	}
+	t := &out.switches[id]
+	sparse := map[uint64]int32{}
+	var dense []int32
+	if high-low < uint64(16+4*len(values)) {
+		dense = make([]int32, high-low+1)
+		t.low, t.dense = low^flip, dense
+	} else {
+		t.sparse = sparse
+	}
+	seen := map[uint64]bool{}
+	for i, v := range values {
+		if !seen[v] {
+			seen[v] = true
+			target(c.from[i], c.from[i].Succs[0], func(pc int) {
+				if dense != nil {
+					dense[v^flip-low] = int32(pc)
+				} else {
+					sparse[v] = int32(pc)
+				}
+			})
+		}
+	}
+	target(last, last.Succs[1], func(pc int) {
+		out.switches[id].other = int32(pc)
+		for i := range dense {
+			if !seen[(low+uint64(i))^flip] {
+				dense[i] = int32(pc)
+			}
+		}
+	})
+	e.emit(instr{op: opSwitch, a: s(at.n), imm: int32(id)})
 }
 
 func (e *emitter) branch(in *ssa.If, b, next *ssa.BasicBlock) {
@@ -858,7 +1094,7 @@ func (e *emitter) branch(in *ssa.If, b, next *ssa.BasicBlock) {
 		yes, no = no, yes
 	}
 	if hasPhis(yes) {
-		e.stubs = append(e.stubs, stub{e.emit(i), b, yes})
+		e.stubs = append(e.stubs, stub{jump: e.emit(i), from: b, to: yes})
 	} else {
 		e.jump(i, yes)
 	}
@@ -901,10 +1137,52 @@ func (e *emitter) instruction(in ssa.Instruction) {
 		e.lea(e.fieldAddress(in), to)
 	case *ssa.IndexAddr:
 		e.lea(e.indexAddress(in), to)
+	case *ssa.MakeClosure:
+		var l layout
+		for _, b := range in.Bindings {
+			l = l.plus(e.layouts.of(b.Type()))
+		}
+		at := e.temp(layout{1, 1})
+		e.emit(instr{op: opNew, d: s(at.n), e: s(at.p), imm: e.aux(aux{cnt: l})})
+		var off layout
+		for _, b := range in.Bindings {
+			l := e.layouts.of(b.Type())
+			e.transfer(address{base: basePointer, at: at, off: off, scaled: -1}, e.val(b), l, true)
+			off = off.plus(l)
+		}
+		e.move(to, layout{e.constant(uint64(e.function(in.Fn.(*ssa.Function)) + 1)), at.p}, layout{1, 1})
+	case *ssa.MakeMap:
+		e.emit(instr{op: opMapMake, e: s(to.p), imm: e.mapType(in.Type())})
+	case *ssa.Lookup:
+		m, k := e.val(in.X), e.val(in.Index)
+		x := aux{cnt: e.layouts.of(in.X.Type().Underlying().(*types.Map).Elem())}
+		x.has[0] = in.CommaOk
+		e.emit(instr{op: opMapGet, a: s(k.n), b: s(k.p), c: s(m.p), d: s(to.n), e: s(to.p), imm: e.aux(x)})
+	case *ssa.MapUpdate:
+		m, k, v := e.val(in.Map), e.val(in.Key), e.val(in.Value)
+		e.emit(instr{op: opMapSet, a: s(k.n), b: s(k.p), c: s(m.p), d: s(v.n), e: s(v.p)})
+	case *ssa.Range:
+		x := e.val(in.X)
+		if isText(in.X.Type()) {
+			e.move(to, x, layout{2, 1})
+			e.emit(instr{op: opMov, a: s(e.constant(0)), d: s(to.n + 2)})
+		} else {
+			e.emit(instr{op: opMapIter, c: s(x.p), d: s(to.n), e: s(to.p)})
+		}
+	case *ssa.Next:
+		e.next(in, to)
+	case *ssa.SliceToArrayPointer:
+		x := e.val(in.X)
+		e.emit(instr{op: opArrayPtr, a: s(x.n), b: s(x.p), d: s(to.n), e: s(to.p), imm: int32(deref(in.Type()).Underlying().(*types.Array).Len())})
 	case *ssa.Index:
+		if isText(in.X.Type()) {
+			x := e.val(in.X)
+			e.emit(instr{op: opStrIdx, a: s(x.n), b: s(x.p), c: s(e.val(in.Index).n), d: s(to.n)})
+			return
+		}
 		array, ok := in.X.Type().Underlying().(*types.Array)
 		if !ok {
-			e.fail("cannot index this type yet")
+			e.failf("cannot index this type yet")
 		}
 		elem := e.layouts.of(in.Type())
 		e.transfer(address{base: baseFrame, at: e.val(in.X), scaled: -1, index: in.Index, n: array.Len(), stride: elem}, to, elem, false)
@@ -913,6 +1191,7 @@ func (e *emitter) instruction(in ssa.Instruction) {
 		e.emit(instr{op: opMake, a: s(e.val(in.Len).n), b: s(e.val(in.Cap).n), d: s(to.n), e: s(to.p), imm: e.aux(aux{cnt: elem})})
 	case *ssa.Slice:
 		x := aux{n: -1}
+		o := opSlice
 		switch t := in.X.Type().Underlying().(type) {
 		case *types.Slice:
 			x.stride = e.layouts.of(t.Elem()).packed()
@@ -920,7 +1199,7 @@ func (e *emitter) instruction(in ssa.Instruction) {
 			array := t.Elem().Underlying().(*types.Array)
 			x.n, x.stride = array.Len(), e.layouts.of(array.Elem()).packed()
 		default:
-			e.fail("cannot slice this type yet")
+			o = opStrSub
 		}
 		x.args[0] = e.val(in.X)
 		for i, bound := range []ssa.Value{in.Low, in.High, in.Max} {
@@ -928,12 +1207,95 @@ func (e *emitter) instruction(in ssa.Instruction) {
 				x.has[i], x.args[i+1] = true, e.val(bound)
 			}
 		}
-		e.emit(instr{op: opSlice, d: s(to.n), e: s(to.p), imm: e.aux(x)})
+		e.emit(instr{op: o, d: s(to.n), e: s(to.p), imm: e.aux(x)})
 	case *ssa.Call:
 		e.call(in, to)
 	default:
-		e.fail("%T is not supported yet", in)
+		e.failf("%T is not supported yet", in)
 	}
+}
+
+func (e *emitter) next(in *ssa.Next, to layout) {
+	it := e.val(in.Iter)
+	l := e.layouts.of(in.Type())
+	t := in.Type().(*types.Tuple)
+	i := instr{op: opMapNext, a: s(it.n), b: s(it.p), d: s(to.n), e: s(to.p)}
+	if !in.IsString {
+		x := aux{cnt: l}
+		x.has[0] = t.At(1).Type() != types.Typ[types.Invalid]
+		x.has[1] = t.At(2).Type() != types.Typ[types.Invalid]
+		i.imm = e.aux(x)
+		e.emit(i)
+		return
+	}
+	i.op = opStrNext
+	if l.n == 3 {
+		e.emit(i)
+		return
+	}
+	at := e.temp(layout{3, 0}).n
+	i.d = s(at)
+	e.emit(i)
+	for j := range t.Len() {
+		if e.layouts.of(t.At(j).Type()).n > 0 {
+			e.emit(instr{op: opMov, a: s(at + j), d: s(to.n)})
+			to.n++
+		}
+	}
+}
+
+// mapType returns the number of the description of a map type.
+func (c *compiler) mapType(t types.Type) int32 {
+	id, ok := c.mapTypes[t]
+	if !ok {
+		m := t.Underlying().(*types.Map)
+		d := &mapType{key: c.layouts.of(m.Key()), value: c.layouts.of(m.Elem())}
+		var at layout
+		var add func(t types.Type)
+		add = func(t types.Type) {
+			switch u := t.Underlying().(type) {
+			case *types.Struct:
+				for i := range u.NumFields() {
+					add(u.Field(i).Type())
+				}
+				return
+			case *types.Array:
+				if c.layouts.of(t).slots() > 0 {
+					for range u.Len() {
+						add(u.Elem())
+					}
+				}
+				return
+			}
+			kind := leafInt
+			switch {
+			case isText(t):
+				kind = leafString
+			case isFloat(t) == 32:
+				kind = leafF32
+			case isFloat(t) == 64:
+				kind = leafF64
+			}
+			if _, ok := t.Underlying().(*types.Pointer); ok {
+				kind = leafPointer
+			}
+			d.leaves = append(d.leaves, leaf{kind, at})
+			at = at.plus(c.layouts.of(t))
+		}
+		if d.key.slots() > 1000 {
+			panic(failure{token.NoPos, fmt.Sprintf("keys of type %s are too large", m.Key())})
+		}
+		add(m.Key())
+		id = int32(len(c.prog.maps))
+		c.mapTypes[t] = id
+		c.prog.maps = append(c.prog.maps, d)
+	}
+	return id
+}
+
+func isText(t types.Type) bool {
+	b, ok := t.Underlying().(*types.Basic)
+	return ok && b.Info()&types.IsString != 0
 }
 
 func isFloat(t types.Type) (bits int) {
@@ -977,7 +1339,7 @@ func (e *emitter) unary(in *ssa.UnOp, to layout) {
 	case in.Op == token.XOR:
 		i.op, i.b = opXor, s(e.constant(math.MaxUint64))
 	default:
-		e.fail("operator %s is not available in scripts", in.Op)
+		e.failf("operator %s is not available in scripts", in.Op)
 	}
 	e.emit(i)
 	if bits == 0 && in.Op != token.NOT {
@@ -989,6 +1351,21 @@ func (e *emitter) binary(in *ssa.BinOp, to layout) {
 	switch in.Op {
 	case token.EQL, token.NEQ:
 		e.equal(in, to)
+		return
+	}
+	if isText(in.X.Type()) {
+		x, y := e.val(in.X), e.val(in.Y)
+		if in.Op == token.GTR || in.Op == token.GEQ {
+			x, y = y, x
+		}
+		i := instr{op: opStrLt, a: s(x.n), b: s(y.n), c: s(x.p), e: s(y.p), d: s(to.n), imm: int32(to.p)}
+		switch in.Op {
+		case token.ADD:
+			i.op = opStrCat
+		case token.LEQ, token.GEQ:
+			i.op = opStrLe
+		}
+		e.emit(i)
 		return
 	}
 	x, y := s(e.val(in.X).n), s(e.val(in.Y).n)
@@ -1046,7 +1423,7 @@ func (e *emitter) binary(in *ssa.BinOp, to layout) {
 			i.op, wraps = choose(opShrS, opShrU, opInvalid, opInvalid), false
 		}
 	default:
-		e.fail("operator %s is not available in scripts", in.Op)
+		e.failf("operator %s is not available in scripts", in.Op)
 	}
 	e.emit(i)
 	if wraps {
@@ -1060,13 +1437,16 @@ func isNil(v ssa.Value) bool {
 }
 
 func (e *emitter) equal(in *ssa.BinOp, to layout) {
-	if _, ok := in.X.Type().Underlying().(*types.Slice); ok {
-		v := in.X
-		if isNil(v) {
-			v = in.Y
-		}
+	v := in.X
+	if isNil(v) {
+		v = in.Y
+	}
+	switch in.X.Type().Underlying().(type) {
+	case *types.Slice, *types.Map:
 		e.emit(instr{op: opIsNil, a: s(e.val(v).p), d: s(to.n)})
-	} else {
+	case *types.Signature:
+		e.emit(instr{op: opEq, a: s(e.val(v).n), b: s(e.constant(0)), d: s(to.n)})
+	default:
 		var parts []types.Type
 		e.leaves(in.X.Type(), &parts)
 		x, y := e.val(in.X), e.val(in.Y)
@@ -1099,7 +1479,7 @@ func (e *emitter) equal(in *ssa.BinOp, to layout) {
 // leaves lists the basic types and pointers that make up a type.
 func (e *emitter) leaves(t types.Type, out *[]types.Type) {
 	if len(*out) > 1000 {
-		e.fail("values of this type are too large to compare")
+		e.failf("values of this type are too large to compare")
 	}
 	switch u := t.Underlying().(type) {
 	case *types.Struct:
@@ -1121,6 +1501,8 @@ func (e *emitter) equalPart(t types.Type, x, y layout, to int) {
 	i := instr{op: opEq, a: s(x.n), b: s(y.n), d: s(to)}
 	if _, ok := t.Underlying().(*types.Pointer); ok {
 		i.op, i.c, i.e = opEqP, s(x.p), s(y.p)
+	} else if isText(t) {
+		i.op, i.c, i.e = opStrEq, s(x.p), s(y.p)
 	} else if bits := isFloat(t); bits == 32 {
 		i.op = opEqF32
 	} else if bits == 64 {
@@ -1129,11 +1511,46 @@ func (e *emitter) equalPart(t types.Type, x, y layout, to int) {
 	e.emit(i)
 }
 
+// conversion recognises conversions from and to strings.
+func conversion(in *ssa.Convert) (kind int32, ok bool) {
+	from, to := in.X.Type().Underlying(), in.Type().Underlying()
+	runes := func(t types.Type) bool {
+		return kindOf(t.(*types.Slice).Elem().Underlying().(*types.Basic)) == kInt32
+	}
+	switch {
+	case isText(to) && isText(from):
+		return 0, false
+	case isText(to):
+		if _, ok := from.(*types.Slice); !ok {
+			return convRune, true
+		}
+		if runes(from) {
+			return convFromRunes, true
+		}
+		return convFromBytes, true
+	case isText(from):
+		if runes(to) {
+			return convToRunes, true
+		}
+		return convToBytes, true
+	}
+	return 0, false
+}
+
 func (e *emitter) convert(in *ssa.Convert, to layout) {
+	if kind, ok := conversion(in); ok {
+		x := e.val(in.X)
+		e.emit(instr{op: opStrConv, a: s(x.n), b: s(x.p), d: s(to.n), e: s(to.p), imm: kind})
+		return
+	}
+	if isText(in.Type()) {
+		e.move(to, e.val(in.X), layout{2, 1})
+		return
+	}
 	from, ok1 := in.X.Type().Underlying().(*types.Basic)
 	target, ok2 := in.Type().Underlying().(*types.Basic)
 	if !ok1 || !ok2 {
-		e.fail("conversion from %s to %s is not supported yet", in.X.Type(), in.Type())
+		e.failf("scripts cannot convert from %s to %s", in.X.Type(), in.Type())
 	}
 	x := e.val(in.X)
 	fromBits, toBits := isFloat(from), isFloat(target)
@@ -1166,50 +1583,110 @@ func (e *emitter) convert(in *ssa.Convert, to layout) {
 }
 
 func (e *emitter) call(in *ssa.Call, to layout) {
-	switch f := in.Call.Value.(type) {
-	case *ssa.Builtin:
+	if f, ok := in.Call.Value.(*ssa.Builtin); ok {
 		e.builtin(in, f.Name(), to)
-	case *ssa.Function:
-		if e.isInit(f) {
-			return
-		}
-		var dst, src, cnt []layout
-		var size layout
-		for _, a := range in.Call.Args {
-			l := e.layouts.of(a.Type())
-			dst, src, cnt = append(dst, size), append(src, e.val(a)), append(cnt, l)
-			size = size.plus(l)
-		}
-		results := e.layouts.of(in.Type())
-		at := e.args(layout{max(size.n, results.n), max(size.p, results.p)})
-		for i := range dst {
-			e.move(at.plus(dst[i]), src[i], cnt[i])
-		}
-		i := instr{a: s(at.n), b: s(at.p)}
-		if id, ok := e.env.hosts[f.Object()]; ok {
-			i.op, i.imm = opHost, int32(id)
-			if h := e.env.funcs[id]; h.op != opInvalid {
-				i.op, i.imm = h.op, h.arg
-			}
-		} else {
-			if len(f.Blocks) == 0 {
-				e.fail("cannot call %s", f.Name())
-			}
-			i.op, i.imm = opCall, int32(e.function(f))
-		}
-		e.emit(i)
-		if len(users(in.Referrers())) > 0 {
-			e.move(to, at, results)
-		}
-	default:
-		e.fail("function values are not supported yet")
+		return
 	}
+	f, isStatic := in.Call.Value.(*ssa.Function)
+	if isStatic && e.isInit(f) {
+		return
+	}
+	var dst, src, cnt []layout
+	var size layout
+	for _, a := range in.Call.Args {
+		l := e.layouts.of(a.Type())
+		dst, src, cnt = append(dst, size), append(src, e.val(a)), append(cnt, l)
+		size = size.plus(l)
+	}
+	results := e.layouts.of(in.Type())
+	at := e.args(layout{max(size.n, results.n, 2), max(size.p, results.p, 1)})
+	for i := range dst {
+		e.move(at.plus(dst[i]), src[i], cnt[i])
+	}
+	i := instr{a: s(at.n), b: s(at.p)}
+	if !isStatic {
+		v := e.val(in.Call.Value)
+		i.op, i.c, i.e = opCallV, s(v.n), s(v.p)
+	} else if id, ok := e.env.hosts[f.Object()]; ok {
+		i.op, i.imm = e.env.funcs[id].call(id)
+	} else {
+		i.op, i.imm = opCall, int32(e.callee(f))
+	}
+	e.emit(i)
+	if len(users(in.Referrers())) > 0 {
+		e.move(to, at, results)
+	}
+}
+
+// call returns the instruction that runs a host function.
+func (h hostEntry) call(id int) (op, int32) {
+	if h.op != opInvalid {
+		return h.op, h.arg
+	}
+	return opHost, int32(id)
+}
+
+// callee returns the number of the function to call for f. If it is a host
+// function that is used as a value, that is a function that calls it.
+func (e *emitter) callee(f *ssa.Function) int {
+	host, ok := e.env.hosts[f.Object()]
+	if !ok {
+		if len(f.Blocks) == 0 {
+			e.failf("cannot call %s", f.Name())
+		}
+		return e.function(f)
+	}
+	id, ok := e.wrappers[host]
+	if !ok {
+		id = len(e.todo)
+		e.wrappers[host] = id
+		h := e.env.funcs[host]
+		o, arg := h.call(host)
+		code := []instr{{op: o, imm: arg}, {op: opRet}}
+		if o != opHost {
+			code = append([]instr{{op: opGas, imm: int32(h.gas)}}, code...)
+		}
+		params, results := e.layouts.of(f.Signature.Params()), e.layouts.of(f.Signature.Results())
+		e.todo = append(e.todo, nil)
+		e.prog.funcs = append(e.prog.funcs, &function{name: h.name, code: code, lines: make([]int32, len(code)), closureAt: -1,
+			frame: layout{max(params.n, results.n, 2), max(params.p, results.p, 1)}, library: true})
+	}
+	return id
 }
 
 func (e *emitter) builtin(in *ssa.Call, name string, to layout) {
 	args := in.Call.Args
 	switch name {
+	case "len":
+		if _, ok := args[0].Type().Underlying().(*types.Map); !ok {
+			e.failf("cannot take the length of %s", args[0].Type())
+		}
+		e.emit(instr{op: opMapLen, c: s(e.val(args[0]).p), d: s(to.n)})
+	case "delete":
+		m, k := e.val(args[0]), e.val(args[1])
+		e.emit(instr{op: opMapDel, a: s(k.n), b: s(k.p), c: s(m.p)})
+	case "clear":
+		x := e.val(args[0])
+		if t, ok := args[0].Type().Underlying().(*types.Slice); ok {
+			e.emit(instr{op: opClear, a: s(x.n), b: s(x.p), imm: e.aux(aux{cnt: e.layouts.of(t.Elem())})})
+		} else {
+			e.emit(instr{op: opMapClear, c: s(x.p)})
+		}
 	case "min", "max":
+		if isText(in.Type()) {
+			o := opStrMin
+			if name == "max" {
+				o = opStrMax
+			}
+			at := e.temp(layout{2, 1})
+			e.move(at, e.val(args[0]), layout{2, 1})
+			for _, a := range args[1:] {
+				x := e.val(a)
+				e.emit(instr{op: o, a: s(at.n), c: s(at.p), b: s(x.n), e: s(x.p), d: s(at.n), imm: int32(at.p)})
+			}
+			e.move(to, at, layout{2, 1})
+			return
+		}
 		o := opMin
 		if name == "max" {
 			o = opMax
@@ -1230,19 +1707,30 @@ func (e *emitter) builtin(in *ssa.Call, name string, to layout) {
 			i.op = opAppendVal
 			x.args[1], x.n = e.at[a], deref(a.Type()).Underlying().(*types.Array).Len()
 		} else {
-			x.args[1] = e.val(args[1])
+			x.args[1] = e.bytes(args[1])
 		}
 		i.imm = e.aux(x)
 		e.emit(i)
 	case "copy":
 		x := aux{cnt: e.layouts.of(args[0].Type().Underlying().(*types.Slice).Elem())}
-		x.args[0], x.args[1] = e.val(args[0]), e.val(args[1])
+		x.args[0], x.args[1] = e.val(args[0]), e.bytes(args[1])
 		d := to.n
 		if len(users(in.Referrers())) == 0 {
 			d = e.temp(layout{1, 0}).n
 		}
 		e.emit(instr{op: opCopy, d: s(d), imm: e.aux(x)})
 	default:
-		e.fail("%s is not supported yet", name)
+		e.failf("scripts do not support %s", name)
 	}
+}
+
+// bytes returns a slice, also for the string that append and copy accept.
+func (e *emitter) bytes(v ssa.Value) layout {
+	x := e.val(v)
+	if !isText(v.Type()) {
+		return x
+	}
+	at := e.temp(layout{3, 1})
+	e.emit(instr{op: opStrConv, a: s(x.n), b: s(x.p), d: s(at.n), e: s(at.p), imm: convToBytes})
+	return at
 }
