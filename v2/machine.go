@@ -90,6 +90,10 @@ type Instance struct {
 	// Dense sees every call of nn.Dense, and may change its output. It is for
 	// tools that train nets. Leave it nil where results must be reproducible.
 	Dense func(DenseCall)
+	// Lines receives the gas that each line of the script has used, if it is
+	// not nil. That makes runs slower. A program that was loaded and not
+	// compiled counts several lines as one.
+	Lines map[int]int64
 }
 
 // DenseCall is a call of nn.Dense. Weights and Biases name the package
@@ -116,6 +120,7 @@ type Call struct {
 	mem     int64
 	n       []uint64
 	p       []*object
+	copying bool // see param.read
 }
 
 // String returns the string whose parts are at n in the numbers and at p in the
@@ -158,6 +163,10 @@ func (c *Call) Charge(gas int64) error {
 // NewInstance sets up the package variables of a script. host is what host
 // functions find in Call.Host.
 func (p *Program) NewInstance(host any, limits Limits) (*Instance, error) {
+	host, err := p.host.accept(host)
+	if err != nil {
+		return nil, err
+	}
 	if limits.State == 0 {
 		limits.State = limits.Memory
 	}
@@ -178,7 +187,7 @@ func (p *Program) NewInstance(host any, limits Limits) (*Instance, error) {
 		}
 	}
 	i.globals.open, i.relinked = p.globals, true
-	if _, err := i.run(context.Background(), p.init, nil, nil, nil); err != nil {
+	if _, err := i.run(context.Background(), p.init, nil, nil, output{}); err != nil {
 		return nil, err
 	}
 	return i, nil
@@ -212,7 +221,7 @@ func (i *Instance) Run(ctx context.Context, name string, args ...any) (Result, e
 		}
 		slots = append(slots, v)
 	}
-	return i.run(ctx, e.fn, slots, texts, e.results)
+	return i.run(ctx, e.fn, slots, texts, output{kinds: e.results})
 }
 
 func encode(v any) (uint64, int32) {
@@ -273,7 +282,15 @@ func f64(v uint64) float64  { return math.Float64frombits(v) }
 func uf32(v float32) uint64 { return uint64(math.Float32bits(v)) }
 func uf64(v float64) uint64 { return math.Float64bits(v) }
 
-func (i *Instance) run(ctx context.Context, fn int, args []uint64, texts []*object, results []int32) (Result, error) {
+// output says how to return the results of a function: as values of basic
+// types, or as they are in n and p.
+type output struct {
+	kinds []int32
+	n     []uint64
+	p     []*object
+}
+
+func (i *Instance) run(ctx context.Context, fn int, args []uint64, refs []*object, out output) (Result, error) {
 	var res Result
 	if err := ctx.Err(); err != nil {
 		return res, err
@@ -284,8 +301,8 @@ func (i *Instance) run(ctx context.Context, fn int, args []uint64, texts []*obje
 	i.running = true
 	m := machines.Get().(*machine)
 	copy(m.n, args)
-	copy(m.p, texts)
-	fuel, mem, high, err := i.exec(ctx, m, i.program.funcs[fn], results, &res.Values)
+	copy(m.p, refs)
+	fuel, mem, high, err := i.exec(ctx, m, i.program.funcs[fn], out, &res.Values)
 	i.running = false
 	res.GasUsed = i.limits.Gas - fuel
 	res.MemoryUsed = i.limits.Memory - mem
@@ -301,31 +318,35 @@ func (i *Instance) run(ctx context.Context, fn int, args []uint64, texts []*obje
 		res.Values = nil
 	}
 	// Do not keep the script's objects alive.
-	clear(m.p[:min(max(high, len(texts)), len(m.p))])
+	clear(m.p[:min(max(high, len(refs)), len(m.p))])
 	m.calls = m.calls[:0]
 	m.host = Call{}
 	machines.Put(m)
 	return res, err
 }
 
-// exec runs a function and reads its results. A bug in this package must not stop the host, so it
-// becomes an error. A panic in a function of the host goes on.
-func (i *Instance) exec(ctx context.Context, m *machine, fn *function, results []int32, values *[]any) (left, mem int64, high int, err error) {
+// exec runs a function and reads its results. A bug in this package must not
+// stop the host, so it becomes an error. A panic in a function of the host goes
+// on.
+func (i *Instance) exec(ctx context.Context, m *machine, fn *function, out output, values *[]any) (left, mem int64, high int, err error) {
 	defer func() {
-		if m.inHost {
+		if m.inHost && !m.host.copying {
 			i.running = false
 			i.rollback()
 			return
 		}
 		if r := recover(); r != nil {
 			left, mem, high = 0, 0, len(m.p)
+			m.inHost = false
 			err = fmt.Errorf("%w: %v", ErrInternal, r)
 		}
 	}()
 	left, mem, high, err = m.exec(ctx, i, fn)
 	if err == nil {
 		var at layout
-		for _, kind := range results {
+		copy(out.n, m.n)
+		copy(out.p, m.p)
+		for _, kind := range out.kinds {
 			if kind == kString {
 				*values = append(*values, text(m.n[at.n:], m.p[at.p]))
 				at = at.plus(layout{2, 1})
@@ -459,10 +480,19 @@ func (m *machine) exec(ctx context.Context, in *Instance, fn *function) (left, m
 	high = fn.frame.p
 	fn.enter(r, q)
 
+	var spending spending
 loop:
 	for {
+		if in.Lines != nil {
+			// Without fuel, the fast loop stops wherever gas is due.
+			spending.count(in, m, fuel+reserve)
+			fuel, reserve = 0, reserve+fuel
+		}
 		pc, fuel = fast(fn, pc, r, q, globals, fuel)
 		i := &fn.code[pc]
+		if in.Lines != nil {
+			spending.fn, spending.pc, spending.left = fn, pc, fuel+reserve
+		}
 		pc++
 		switch i.op {
 		// The fast loop stops at an instruction that it cannot complete. For
@@ -1068,6 +1098,9 @@ loop:
 			break loop
 		}
 	}
+	if in.Lines != nil {
+		spending.count(in, m, fuel+reserve)
+	}
 	if err != nil {
 		// Blame the script, not a package that it called.
 		for top := len(m.calls) - 1; fn.library && top >= 0; top-- {
@@ -1080,6 +1113,42 @@ loop:
 		err = &RunError{fn.name, line, err}
 	}
 	return fuel + reserve, mem, high, err
+}
+
+// spending is the instruction that may use gas next, and the gas before it.
+type spending struct {
+	fn   *function
+	pc   int
+	left int64
+}
+
+// count adds what the last instruction has used to Instance.Lines.
+func (s *spending) count(in *Instance, m *machine, left int64) {
+	used := s.left - left
+	if s.fn == nil || used == 0 {
+		return
+	}
+	fn, pc := s.fn, s.pc
+	i := &fn.code[pc]
+	switch i.op {
+	case opJmp, opJnz, opJz, opJeq, opJne, opJlt, opJle, opJltu, opJleu:
+		pc = int(i.imm) - 1 // the opGas that the jump skips
+	}
+	if lines := fn.stretches[int32(pc)]; lines != nil {
+		for _, l := range lines {
+			in.Lines[int(l.line)] += l.gas
+		}
+		return
+	}
+	// The gas of a package counts for the line that calls it.
+	calls := m.calls
+	if i.op == opCall || i.op == opCallV {
+		calls = calls[:max(0, len(calls)-1)]
+	}
+	for top := len(calls) - 1; fn.library && top >= 0; top-- {
+		fn, pc = calls[top].fn, calls[top].pc-1
+	}
+	in.Lines[int(fn.lines[pc])] += used
 }
 
 // fast runs instructions until one needs more than the current frame, or

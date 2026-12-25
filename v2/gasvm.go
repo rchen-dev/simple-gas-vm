@@ -59,7 +59,7 @@ type HostFunc func(c *Call) error
 
 // Package is a package that the host offers to scripts. Source is Go source
 // that declares its constants, types and functions. Function bodies are
-// ignored. A line "//gas:20" in the comment of a function sets its price,
+// ignored, but methods and variables work as in a script. A line "//gas:20" in the comment of a function sets its price,
 // which is 1 otherwise.
 type Package struct {
 	Path   string
@@ -74,6 +74,9 @@ type Env struct {
 	hosts map[types.Object]int
 	funcs []hostEntry
 	libs  map[string]*library
+	// host is the type of the host, if NewEnv made the environment.
+	host    *hostType
+	entries []required
 }
 
 type hostEntry struct {
@@ -97,9 +100,25 @@ var sizes = types.SizesFor("gc", "amd64")
 
 const goVersion = "go1.24"
 
-// New prepares an environment. It fails if a declared function has no
-// implementation, or the other way round.
+// New prepares an environment from packages whose functions use Call. Most
+// games want NewEnv, which takes ordinary methods.
+//
+// New fails if a declared function has no implementation, or the other way
+// round.
 func New(packages ...Package) (*Env, error) {
+	e, err := newEnv()
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range packages {
+		if err := e.add(p.Path, p.Source, p.Funcs, nil); err != nil {
+			return nil, err
+		}
+	}
+	return e, nil
+}
+
+func newEnv() (*Env, error) {
 	e := &Env{files: token.NewFileSet(), pkgs: map[string]*types.Package{}, hosts: map[types.Object]int{}, libs: map[string]*library{}}
 	mathSource, mathOps := mathPackage()
 	for _, b := range []struct {
@@ -116,11 +135,6 @@ func New(packages ...Package) (*Env, error) {
 	}
 	for _, l := range libraries {
 		if err := e.addLibrary(l.path, l.source); err != nil {
-			return nil, err
-		}
-	}
-	for _, p := range packages {
-		if err := e.add(p.Path, p.Source, p.Funcs, nil); err != nil {
 			return nil, err
 		}
 	}
@@ -150,10 +164,38 @@ func (e *Env) addLibrary(path, source string) error {
 	return nil
 }
 
+// add makes a package of the host available. Functions come from funcs, or are
+// instructions listed in ops.
 func (e *Env) add(path, source string, funcs map[string]HostFunc, ops map[string]hostEntry) error {
-	if e.pkgs[path] != nil {
-		return fmt.Errorf("duplicate package %q", path)
+	if ops != nil {
+		return e.addBuiltin(path, source, ops)
 	}
+	file, err := e.parseAPI(path, source, false)
+	if err != nil {
+		return err
+	}
+	found := 0
+	err = e.addAPI(path, file, false, func(name string, _ *types.Signature) (HostFunc, error) {
+		if funcs[name] == nil {
+			return nil, fmt.Errorf("function %s.%s has no implementation", path, name)
+		}
+		found++
+		return funcs[name], nil
+	})
+	if err != nil {
+		return err
+	}
+	if found != len(funcs) {
+		for name := range funcs {
+			if _, ok := e.pkgs[path].Scope().Lookup(name).(*types.Func); !ok {
+				return fmt.Errorf("package %q does not declare function %s", path, name)
+			}
+		}
+	}
+	return nil
+}
+
+func (e *Env) addBuiltin(path, source string, ops map[string]hostEntry) error {
 	file, err := parser.ParseFile(e.files, path, source, parser.ParseComments|parser.SkipObjectResolution)
 	if err != nil {
 		return err
@@ -163,86 +205,149 @@ func (e *Env) add(path, source string, funcs map[string]HostFunc, ops map[string
 	if err != nil {
 		return err
 	}
-	found := 0
 	for _, decl := range file.Decls {
-		pos := e.files.Position(decl.Pos())
-		if g, ok := decl.(*ast.GenDecl); ok && g.Tok == token.VAR {
-			return CompileError{pos, "host packages cannot declare variables yet"}
-		}
-		fn, ok := decl.(*ast.FuncDecl)
-		if !ok {
-			continue
-		}
-		if fn.Recv != nil || fn.Type.TypeParams != nil {
-			return CompileError{pos, "host packages cannot declare methods or generic functions yet"}
-		}
-		name := fn.Name.Name
-		entry, ok := ops[name]
-		if !ok {
-			entry.run = funcs[name]
-			if entry.run == nil {
-				return CompileError{pos, fmt.Sprintf("function %s.%s has no implementation", path, name)}
+		if fn, ok := decl.(*ast.FuncDecl); ok {
+			entry := ops[fn.Name.Name]
+			entry.name = path + "." + fn.Name.Name
+			if entry.gas, err = price(fn.Doc); err != nil {
+				return err
 			}
-			found++
-		}
-		entry.name = path + "." + name
-		if entry.gas, err = price(fn.Doc); err != nil {
-			return CompileError{pos, err.Error()}
-		}
-		obj := pkg.Scope().Lookup(name)
-		_, err := layoutOf(obj.Type().(*types.Signature).Params())
-		if err == nil {
-			_, err = layoutOf(obj.Type().(*types.Signature).Results())
-		}
-		if err == nil && !ok {
-			err = canCross(obj.Type().(*types.Signature))
-		}
-		if err != nil {
-			return CompileError{pos, err.Error()}
-		}
-		entry.signature = shape(obj.Type())
-		e.hosts[obj] = len(e.funcs)
-		e.funcs = append(e.funcs, entry)
-	}
-	if found != len(funcs) {
-		for name := range funcs {
-			if _, ok := pkg.Scope().Lookup(name).(*types.Func); !ok {
-				return fmt.Errorf("package %q does not declare function %s", path, name)
-			}
+			e.hosts[pkg.Scope().Lookup(fn.Name.Name)] = len(e.funcs)
+			e.funcs = append(e.funcs, entry)
 		}
 	}
 	e.pkgs[path] = pkg
 	return nil
 }
 
-// canCross reports an error if a host function cannot have a signature yet.
-func canCross(s *types.Signature) error {
-	var ok func(t types.Type) bool
-	ok = func(t types.Type) bool {
+// parseAPI reads the source of a host package. The bodies of its functions are
+// replaced, unless they are wanted.
+func (e *Env) parseAPI(path, source string, bodies bool) (*ast.File, error) {
+	if e.pkgs[path] != nil {
+		return nil, fmt.Errorf("duplicate package %q", path)
+	}
+	file, err := parser.ParseFile(e.files, path+".go", source, parser.ParseComments|parser.SkipObjectResolution)
+	if err != nil {
+		return nil, err
+	}
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Recv != nil {
+			continue
+		}
+		if fn.Name.Name == "init" {
+			return nil, CompileError{e.files.Position(fn.Pos()), "host packages cannot have init functions"}
+		}
+		if fn.Body == nil || !bodies {
+			at := fn.Type.End()
+			fn.Body = &ast.BlockStmt{Lbrace: at, Rbrace: at, List: []ast.Stmt{&ast.ExprStmt{X: &ast.CallExpr{
+				Fun: &ast.Ident{NamePos: at, Name: "panic"}, Lparen: at, Rparen: at,
+				Args: []ast.Expr{&ast.BasicLit{ValuePos: at, Kind: token.STRING, Value: `"host"`}},
+			}}}}
+		}
+	}
+	return file, nil
+}
+
+// addAPI checks a host package and finds the implementations of its functions.
+// typed says that they can take and return slices.
+func (e *Env) addAPI(path string, file *ast.File, typed bool, find func(name string, sig *types.Signature) (HostFunc, error)) error {
+	// Compiling the package as a script checks everything in it.
+	if _, _, err := e.compile(e.files, file); err != nil {
+		return err
+	}
+	info := newInfo()
+	conf := types.Config{Importer: e, Sizes: sizes, GoVersion: goVersion}
+	pkg, err := conf.Check(path, e.files, []*ast.File{file}, info)
+	if err != nil {
+		return err
+	}
+	var problems []error
+	code := false
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok {
+			g := decl.(*ast.GenDecl)
+			code = code || g.Tok == token.VAR
+			continue
+		}
+		if fn.Recv != nil {
+			code = true
+			continue
+		}
+		fail := func(err error) {
+			problems = append(problems, CompileError{e.files.Position(decl.Pos()), err.Error()})
+		}
+		sig := info.Defs[fn.Name].Type().(*types.Signature)
+		if err := canCross(sig, typed); err != nil {
+			fail(err)
+			continue
+		}
+		run, err := find(fn.Name.Name, sig)
+		if err != nil {
+			fail(err)
+			continue
+		}
+		entry := hostEntry{name: path + "." + fn.Name.Name, run: run, signature: shape(sig)}
+		if entry.gas, err = price(fn.Doc); err != nil {
+			fail(err)
+			continue
+		}
+		e.hosts[info.Defs[fn.Name]] = len(e.funcs)
+		e.funcs = append(e.funcs, entry)
+	}
+	if len(problems) > 0 {
+		return errors.Join(problems...)
+	}
+	if code {
+		e.libs[path] = &library{file, info}
+	}
+	e.pkgs[path] = pkg
+	return nil
+}
+
+// canCross reports an error if a host function cannot have a signature. Slices
+// can only cross if the host function has Go types.
+func canCross(s *types.Signature, typed bool) error {
+	inside := map[types.Type]bool{}
+	var problem func(t types.Type) string
+	problem = func(t types.Type) string {
+		if inside[t] {
+			return "contains itself"
+		}
+		inside[t] = true
+		defer delete(inside, t)
 		switch t := t.Underlying().(type) {
 		case *types.Basic:
-			return true
+			return ""
 		case *types.Struct:
 			for i := range t.NumFields() {
-				if !ok(t.Field(i).Type()) {
-					return false
+				if p := problem(t.Field(i).Type()); p != "" {
+					return p
 				}
 			}
-			return true
+			return ""
 		case *types.Array:
-			return ok(t.Elem())
+			return problem(t.Elem())
+		case *types.Slice:
+			if typed {
+				return problem(t.Elem())
+			}
+			return "needs an environment made by NewEnv"
 		}
-		return false
+		return "is or contains a map, pointer or function"
 	}
 	for _, list := range []*types.Tuple{s.Params(), s.Results()} {
 		for i := range list.Len() {
-			if t := list.At(i).Type(); !ok(t) {
-				return fmt.Errorf("host functions cannot take or return %s yet", t)
+			if t := list.At(i).Type(); problem(t) != "" {
+				return fmt.Errorf("%s cannot be passed between script and game: it %s", types.TypeString(t, noPackage), problem(t))
 			}
 		}
 	}
 	return nil
 }
+
+func noPackage(*types.Package) string { return "" }
 
 func price(doc *ast.CommentGroup) (int64, error) {
 	if doc != nil {

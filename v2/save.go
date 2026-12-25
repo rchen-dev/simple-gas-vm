@@ -53,7 +53,16 @@ func (e *Env) Load(data []byte) (*Program, error) {
 	if len(data) < 4 || crc32.ChecksumIEEE(data[:len(data)-4]) != binary.LittleEndian.Uint32(data[len(data)-4:]) {
 		return nil, errors.New("saved program is damaged")
 	}
-	return e.load(data[:len(data)-4])
+	p, err := e.load(data[:len(data)-4])
+	if err != nil {
+		return nil, err
+	}
+	for _, want := range e.entries {
+		if err := want.check(p); err != nil {
+			return nil, err
+		}
+	}
+	return p, nil
 }
 
 func (e *Env) load(data []byte) (p *Program, err error) {
@@ -88,7 +97,7 @@ func (e *Env) load(data []byte) (p *Program, err error) {
 		hosts[i].gas = int64(gas)
 	}
 	p = r.program()
-	p.hosts = hosts
+	p.hosts, p.host = hosts, e.host
 	if len(r.b) > 0 {
 		panic(badProgram("data after the end"))
 	}
@@ -112,6 +121,8 @@ func shape(t types.Type) string {
 		return "{" + strings.Join(parts, " ") + "}"
 	case *types.Array:
 		return fmt.Sprintf("[%d]%s", t.Len(), shape(t.Elem()))
+	case *types.Slice:
+		return "[]" + shape(t.Elem())
 	case *types.Tuple:
 		var parts []string
 		for i := range t.Len() {

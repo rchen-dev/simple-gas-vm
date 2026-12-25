@@ -1,5 +1,7 @@
 # Simple Gas VM
 
+> Version 2, whose scripts are ordinary Go, is under development in [v2](v2/README.md).
+
 An importable Go library for compiling and running small, gas-metered decision scripts. The host supplies domain-specific constants and functions, controls the budget, and owns any external state.
 
 ```sh

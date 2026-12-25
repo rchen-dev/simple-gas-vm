@@ -97,7 +97,7 @@ func TestLoad(t *testing.T) {
 func tryForged(t *testing.T, p *Program) {
 	start := time.Now()
 	limits := Limits{Gas: 20_000, Memory: 1 << 20, State: 1 << 24}
-	in, err := p.NewInstance(nil, limits)
+	in, err := p.NewInstance(testHost(), limits)
 	if err == nil {
 		for name, e := range p.entries {
 			args := make([]any, len(e.params))
@@ -145,18 +145,19 @@ func narrow(v uint64, kind int32) any {
 
 // TestForged changes programs at random and runs those that pass the verifier.
 func TestForged(t *testing.T) {
-	env, err := New()
-	if err != nil {
-		t.Fatal(err)
-	}
+	env := testEnv(t)
 	g := rand.New(rand.NewPCG(7, 8))
 	accepted, rejected := 0, 0
+	sources := []string{"package bot\n" + unitScript}
 	for _, path := range []string{"internal/golden/golden.go", "internal/golden/lang/lang.go"} {
 		source, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		program, err := env.Compile("bot.go", string(source))
+		sources = append(sources, string(source))
+	}
+	for _, source := range sources {
+		program, err := env.Compile("bot.go", source)
 		if err != nil {
 			t.Fatal(err)
 		}

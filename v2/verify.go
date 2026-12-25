@@ -73,7 +73,17 @@ func (p *Program) verifyFunction(f *function) string {
 			return ""
 		}
 		if int(to) <= from {
-			return "loop costs no gas"
+			// A loop may start with a game function that is called before
+			// anything has to be paid.
+			for pc := int(to); f.code[pc].op != opGas; pc++ {
+				switch f.code[pc].op {
+				case opJmp, opJnz, opJz, opJeq, opJne, opJlt, opJle, opJltu, opJleu, opSwitch, opSwitchStr, opRet, opPanic:
+					return "loop costs no gas"
+				}
+				if pc+1 == len(f.code) {
+					return "function has no end"
+				}
+			}
 		}
 		free[to] = true
 		return ""

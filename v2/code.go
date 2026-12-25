@@ -244,11 +244,20 @@ type function struct {
 	closureAt int  // where a closure finds its object, or -1
 	library   bool // not written by the author of the script
 	frame     layout
+	// stretches tells which lines the gas of an opGas is for. Loaded programs
+	// do not have it.
+	stretches map[int32][]lineGas
+}
+
+type lineGas struct {
+	line int32
+	gas  int64
 }
 
 // Program is a compiled script. It is safe for concurrent use.
 type Program struct {
 	hosts   []hostEntry
+	host    *hostType
 	funcs   []*function
 	entries map[string]entry
 	init    int

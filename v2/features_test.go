@@ -112,7 +112,6 @@ func TestFeaturesAreComplete(t *testing.T) {
 func languagePage(t *testing.T) string {
 	var s strings.Builder
 	s.WriteString(`# Script language
-
 <!-- Generated from features.go by go test -run LanguagePage -update. -->
 
 **Scripts are Go.** If it compiles in Go and is not listed here, it works here.
@@ -128,12 +127,13 @@ func languagePage(t *testing.T) string {
 			fmt.Fprintf(&s, "| %s | %s |\n", strings.ToUpper(f.name[:1])+f.name[1:], f.instead)
 		}
 	}
-	s.WriteString("| Other packages | The ones below |\n\n## Packages\n\n| Package | What it has |\n| --- | --- |\n")
+	s.WriteString("\n## Packages, and what they have\n\n")
 	env, err := New()
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{"cmp", "gas", "math", "nn", "slices", "strconv", "strings"} {
+	var short []string
+	for _, path := range []string{"cmp", "gas", "nn", "strconv", "math", "slices", "strings"} {
 		var names []string
 		constants := false
 		for _, name := range env.pkgs[path].Scope().Names() {
@@ -151,22 +151,23 @@ func languagePage(t *testing.T) string {
 		if constants {
 			list += ", and the usual constants"
 		}
-		fmt.Fprintf(&s, "| `%s` | %s |\n", path, list)
+		if len(names) < 3 {
+			short = append(short, fmt.Sprintf("`%s`: %s", path, list))
+			continue
+		}
+		fmt.Fprintf(&s, "- `%s`: %s\n", path, list)
 	}
+	fmt.Fprintf(&s, "- %s\n", strings.Join(short, "; "))
 	s.WriteString(`
 ## Different from normal Go
 
 - Maps iterate in the order in which keys were added.
-- Package variables last between runs. If a run fails, their changes are undone.
-- The game limits how much they may hold.
-- ` + "`panic`" + ` takes a string.
+- Package variables last between runs, and the game limits their size. If a run fails, their changes are undone.
+- Slices that the game returns are copies.
+- ` + "`panic`" + ` takes a string. It ends the run, and so does going over the limit of gas, memory or call depth.
 - Converting a float that does not fit an integer gives the nearest one that does, and 0 for NaN.
 - ` + "`slices.SortFunc`" + ` keeps the order of equal elements.
-- Going over the limit of gas, memory or call depth ends the run.
-
-## Cost
-
-A simple operation costs 1 gas. Constants, and variables with constant elements such as weights, are free. A ` + "`switch`" + ` on constants costs the same whichever case matches, and so does an ` + "`if`" + ` chain that compares one value with constants. Allocating, copying and text cost more the bigger they are. ` + "`gas.Left()`" + ` tells what remains.
+- A simple operation costs 1 gas. Allocating, copying and text cost more the bigger they are. Constants, and variables with constant elements such as weights, are free. A ` + "`switch`" + ` on constants costs the same whichever case matches.
 `)
 	return s.String()
 }
@@ -174,32 +175,39 @@ A simple operation costs 1 gas. Constants, and variables with constant elements 
 const exampleScript = `package bot
 
 import (
-	"slices"
-
 	"game"
+	"slices"
 )
 
-var visits = map[int]int{} // kept between runs
+var seen = map[int]int{} // kept between runs
 
 func Decide() {
-	ids := make([]int, game.Enemies())
-	for i := range ids {
-		ids[i] = i
+	units := game.Enemies()
+	slices.SortFunc(units, func(a, b game.Unit) int { return a.HP - b.HP })
+	for _, u := range units {
+		if seen[u.ID]++; seen[u.ID] > 5 || u.HP < 20 {
+			game.Attack(u.ID)
+			return
+		}
 	}
-	slices.SortFunc(ids, func(a, b int) int { return game.HP(a) - game.HP(b) })
-	visits[ids[0]]++
-	switch {
-	case game.HP(ids[0]) < 20, visits[ids[0]] > 5:
-		game.Attack(ids[0])
-	default:
-		game.Wait()
-	}
+	game.Wait()
 }
 `
 
+type exampleUnit struct{ ID, HP int }
+
+type example struct {
+	units  []exampleUnit
+	orders []string
+}
+
+func (e *example) Enemies() []exampleUnit { return e.units }
+func (e *example) Attack(id int)          { e.orders = append(e.orders, fmt.Sprint("attack ", id)) }
+func (e *example) Wait()                  { e.orders = append(e.orders, "wait") }
+
 func TestLanguagePage(t *testing.T) {
 	page := languagePage(t)
-	if n := strings.Count(page, "\n"); n > 75 {
+	if n := strings.Count(page, "\n"); n >= 60 {
 		t.Errorf("the page has %d lines", n)
 	}
 	if *update {
@@ -212,21 +220,15 @@ func TestLanguagePage(t *testing.T) {
 		t.Errorf("LANGUAGE.md is out of date: run go test -run LanguagePage -update (%v)", err)
 	}
 
-	var orders []string
-	hp := []int64{50, 30, 90}
-	in := instance(t, roomy, strings.TrimPrefix(exampleScript, "package bot\n"), Package{Path: "game",
-		Source: "package game\nfunc Enemies() int\nfunc HP(i int) int\nfunc Attack(i int)\nfunc Wait()", Funcs: map[string]HostFunc{
-			"Enemies": func(c *Call) error { c.SetInt(0, int64(len(hp))); return nil },
-			"HP":      func(c *Call) error { c.SetInt(0, hp[c.Int(0)]); return nil },
-			"Attack":  func(c *Call) error { orders = append(orders, fmt.Sprint("attack ", c.Int(0))); return nil },
-			"Wait":    func(*Call) error { orders = append(orders, "wait"); return nil },
-		}})
+	host := &example{units: []exampleUnit{{1, 50}, {2, 30}, {3, 90}}}
+	in := hosted(t, "package game\ntype Unit struct{ ID, HP int }\nfunc Enemies() []Unit\nfunc Attack(id int)\nfunc Wait()",
+		host, roomy, strings.TrimPrefix(exampleScript, "package bot\n"))
 	for range 6 {
 		if _, err := in.Run(context.Background(), "Decide"); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if got := strings.Join(orders, ", "); got != "wait, wait, wait, wait, wait, attack 1" {
+	if got := strings.Join(host.orders, ", "); got != "wait, wait, wait, wait, wait, attack 2" {
 		t.Errorf("got %s", got)
 	}
 }

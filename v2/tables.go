@@ -184,10 +184,15 @@ func (c *compiler) fillElements(info *types.Info, lit *ast.CompositeLit, elem ty
 }
 
 // placeTables gives the tables their places in the globals.
-func (c *compiler) placeTables(tables []pendingTable) {
+func (c *compiler) placeTables(build *ssa.Program, tables []pendingTable) {
 	for _, t := range tables {
-		at := c.global(c.main.Members[t.variable.Name()].(*ssa.Global))
-		out := constTable{name: t.variable.Name(), at: at, n: t.n, p: t.p, length: t.length}
+		pkg := build.Package(t.variable.Pkg())
+		at := c.global(pkg.Members[t.variable.Name()].(*ssa.Global))
+		name := t.variable.Name()
+		if pkg != c.main {
+			name = pkg.Pkg.Name() + "." + name
+		}
+		out := constTable{name: name, at: at, n: t.n, p: t.p, length: t.length}
 		if t.slice {
 			out.header = &layout{at.n, at.p}
 			out.at = c.prog.globals

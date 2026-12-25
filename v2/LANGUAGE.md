@@ -1,5 +1,4 @@
 # Script language
-
 <!-- Generated from features.go by go test -run LanguagePage -update. -->
 
 **Scripts are Go.** If it compiles in Go and is not listed here, it works here.
@@ -8,26 +7,22 @@
 package bot
 
 import (
-	"slices"
-
 	"game"
+	"slices"
 )
 
-var visits = map[int]int{} // kept between runs
+var seen = map[int]int{} // kept between runs
 
 func Decide() {
-	ids := make([]int, game.Enemies())
-	for i := range ids {
-		ids[i] = i
+	units := game.Enemies()
+	slices.SortFunc(units, func(a, b game.Unit) int { return a.HP - b.HP })
+	for _, u := range units {
+		if seen[u.ID]++; seen[u.ID] > 5 || u.HP < 20 {
+			game.Attack(u.ID)
+			return
+		}
 	}
-	slices.SortFunc(ids, func(a, b int) int { return game.HP(a) - game.HP(b) })
-	visits[ids[0]]++
-	switch {
-	case game.HP(ids[0]) < 20, visits[ids[0]] > 5:
-		game.Attack(ids[0])
-	default:
-		game.Wait()
-	}
+	game.Wait()
 }
 ```
 
@@ -45,30 +40,20 @@ func Decide() {
 | Complex numbers | two floats |
 | Uintptr | uint64 |
 | Print and println | gas.Log |
-| Other packages | The ones below |
 
-## Packages
+## Packages, and what they have
 
-| Package | What it has |
-| --- | --- |
-| `cmp` | `Compare`, `Less` |
-| `gas` | `Left`, `Log` |
-| `math` | `Abs`, `Acos`, `Asin`, `Atan`, `Atan2`, `Ceil`, `Cos`, `Exp`, `Floor`, `Hypot`, `Inf`, `IsInf`, `IsNaN`, `Log`, `Max`, `Min`, `Mod`, `NaN`, `Pow`, `Round`, `Sin`, `Sqrt`, `Tan`, `Tanh`, `Trunc`, and the usual constants |
-| `nn` | `Dense` |
-| `slices` | `Contains`, `ContainsFunc`, `Index`, `IndexFunc`, `Max`, `Min`, `Reverse`, `Sort`, `SortFunc`, `SortStableFunc` |
-| `strconv` | `Itoa` |
-| `strings` | `Contains`, `HasPrefix`, `HasSuffix`, `Index`, `Join`, `Repeat`, `Split` |
+- `math`: `Abs`, `Acos`, `Asin`, `Atan`, `Atan2`, `Ceil`, `Cos`, `Exp`, `Floor`, `Hypot`, `Inf`, `IsInf`, `IsNaN`, `Log`, `Max`, `Min`, `Mod`, `NaN`, `Pow`, `Round`, `Sin`, `Sqrt`, `Tan`, `Tanh`, `Trunc`, and the usual constants
+- `slices`: `Contains`, `ContainsFunc`, `Index`, `IndexFunc`, `Max`, `Min`, `Reverse`, `Sort`, `SortFunc`, `SortStableFunc`
+- `strings`: `Contains`, `HasPrefix`, `HasSuffix`, `Index`, `Join`, `Repeat`, `Split`
+- `cmp`: `Compare`, `Less`; `gas`: `Left`, `Log`; `nn`: `Dense`; `strconv`: `Itoa`
 
 ## Different from normal Go
 
 - Maps iterate in the order in which keys were added.
-- Package variables last between runs. If a run fails, their changes are undone.
-- The game limits how much they may hold.
-- `panic` takes a string.
+- Package variables last between runs, and the game limits their size. If a run fails, their changes are undone.
+- Slices that the game returns are copies.
+- `panic` takes a string. It ends the run, and so does going over the limit of gas, memory or call depth.
 - Converting a float that does not fit an integer gives the nearest one that does, and 0 for NaN.
 - `slices.SortFunc` keeps the order of equal elements.
-- Going over the limit of gas, memory or call depth ends the run.
-
-## Cost
-
-A simple operation costs 1 gas. Constants, and variables with constant elements such as weights, are free. A `switch` on constants costs the same whichever case matches, and so does an `if` chain that compares one value with constants. Allocating, copying and text cost more the bigger they are. `gas.Left()` tells what remains.
+- A simple operation costs 1 gas. Allocating, copying and text cost more the bigger they are. Constants, and variables with constant elements such as weights, are free. A `switch` on constants costs the same whichever case matches.

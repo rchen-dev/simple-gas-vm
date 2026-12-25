@@ -8,16 +8,35 @@ import (
 	"go/token"
 	"go/types"
 	"math"
+	"strings"
 
 	"golang.org/x/tools/go/ssa"
 )
 
 // Compile translates a script. filename is used in messages.
-func (e *Env) Compile(filename, source string) (prog *Program, err error) {
+func (e *Env) Compile(filename, source string) (*Program, error) {
 	if len(source) > maxSource {
 		return nil, fmt.Errorf("source exceeds %d bytes", maxSource)
 	}
 	files := token.NewFileSet()
+	file, err := parser.ParseFile(files, filename, source, parser.SkipObjectResolution)
+	if err != nil {
+		return nil, err
+	}
+	prog, _, err := e.compile(files, file)
+	if err != nil {
+		return nil, err
+	}
+	for _, want := range e.entries {
+		if err := want.check(prog); err != nil {
+			return nil, CompileError{files.Position(file.Package), err.Error()}
+		}
+	}
+	return prog, nil
+}
+
+// compile also returns the numbers of all functions that are not methods.
+func (e *Env) compile(files *token.FileSet, file *ast.File) (prog *Program, ids map[string]int, err error) {
 	defer func() {
 		switch r := recover().(type) {
 		case nil:
@@ -27,36 +46,34 @@ func (e *Env) Compile(filename, source string) (prog *Program, err error) {
 			prog, err = nil, fmt.Errorf("%w while compiling: %v", ErrInternal, r)
 		}
 	}()
-	file, err := parser.ParseFile(files, filename, source, parser.SkipObjectResolution)
-	if err != nil {
-		return nil, err
-	}
 	if pos, message := e.checkSize(file); message != "" {
-		return nil, CompileError{files.Position(pos), message}
+		return nil, nil, CompileError{files.Position(pos), message}
 	}
 	if pos, message := check(file); message != "" {
-		return nil, CompileError{files.Position(pos), message}
+		return nil, nil, CompileError{files.Position(pos), message}
 	}
 	if pos, message := checkTypes(file); message != "" {
-		return nil, CompileError{files.Position(pos), message}
+		return nil, nil, CompileError{files.Position(pos), message}
 	}
 	info := newInfo()
 	conf := types.Config{Importer: e, Sizes: sizes, GoVersion: goVersion}
 	pkg, err := conf.Check(file.Name.Name, files, []*ast.File{file}, info)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	if pos, message := checkUses(file, info); message != "" {
-		return nil, CompileError{files.Position(pos), message}
+		return nil, nil, CompileError{files.Position(pos), message}
 	}
 
 	c := &compiler{env: e, files: files, layouts: layouts{}, ids: map[*ssa.Function]int{}, wrappers: map[int]int{},
-		globals: map[*ssa.Global]layout{}, mapTypes: map[types.Type]int32{}, prog: &Program{hosts: e.funcs, entries: map[string]entry{}}}
+		globals: map[*ssa.Global]layout{}, mapTypes: map[types.Type]int32{}, inits: map[*types.Package]bool{},
+		prog: &Program{hosts: e.funcs, host: e.host, entries: map[string]entry{}}}
 	tables := c.constTables(info)
 
 	build := ssa.NewProgram(files, ssa.InstantiateGenerics)
 	imported := map[*types.Package]bool{}
+	var libs []*ssa.Package
 	var add func(p *types.Package)
 	add = func(p *types.Package) {
 		for _, i := range p.Imports() {
@@ -66,7 +83,12 @@ func (e *Env) Compile(filename, source string) (prog *Program, err error) {
 			imported[i] = true
 			add(i)
 			if l := e.libs[i.Path()]; l != nil {
-				build.CreatePackage(i, []*ast.File{l.file}, l.info, true).Build()
+				info := *l.info // constTables changes the order, and others use it too
+				tables = append(tables, c.constTables(&info)...)
+				c.inits[i] = len(info.InitOrder) > 0
+				p := build.CreatePackage(i, []*ast.File{l.file}, &info, true)
+				p.Build()
+				libs = append(libs, p)
 			} else {
 				build.CreatePackage(i, nil, nil, true)
 			}
@@ -76,23 +98,31 @@ func (e *Env) Compile(filename, source string) (prog *Program, err error) {
 	main := build.CreatePackage(pkg, []*ast.File{file}, info, false)
 	main.Build()
 	c.main = main
-	isTable := map[string]bool{}
+	isTable := map[types.Object]bool{}
 	for _, t := range tables {
-		isTable[t.variable.Name()] = true
+		isTable[t.variable] = true
 	}
-	for _, name := range pkg.Scope().Names() {
-		if g, ok := main.Members[name].(*ssa.Global); ok && !isTable[name] {
-			c.global(g)
+	for _, p := range append(libs, main) {
+		for _, name := range p.Pkg.Scope().Names() {
+			if g, ok := p.Members[name].(*ssa.Global); ok && !isTable[g.Object()] {
+				c.global(g)
+			}
+		}
+		if p == main || c.inits[p.Pkg] {
+			c.global(p.Var("init$guard"))
 		}
 	}
-	c.global(main.Var("init$guard"))
 	c.prog.variables = c.prog.globals
-	c.placeTables(tables)
+	c.placeTables(build, tables)
 	c.prog.init = c.function(main.Func("init"))
+	ids = map[string]int{}
 	for _, decl := range file.Decls {
 		if fn, ok := decl.(*ast.FuncDecl); ok {
 			if obj, ok := info.Defs[fn.Name].(*types.Func); ok && fn.Name.Name != "_" && fn.Name.Name != "init" {
 				id := c.function(build.FuncValue(obj))
+				if fn.Recv == nil {
+					ids[fn.Name.Name] = id
+				}
 				if fn.Recv == nil && fn.Name.IsExported() {
 					if params, results, ok := kinds(obj.Type().(*types.Signature)); ok {
 						c.prog.entries[fn.Name.Name] = entry{id, params, results}
@@ -106,7 +136,7 @@ func (e *Env) Compile(filename, source string) (prog *Program, err error) {
 			*c.prog.funcs[i] = *c.compile(c.todo[i])
 		}
 	}
-	return c.prog, nil
+	return c.prog, ids, nil
 }
 
 // kinds lists the parameters and results of a function that a host can call.
@@ -175,6 +205,7 @@ type compiler struct {
 	// wrappers are the functions that stand for host functions used as values.
 	wrappers map[int]int
 	mapTypes map[types.Type]int32
+	inits    map[*types.Package]bool // imported packages with variables to set up
 	// tableSlots is the size of all constant tables so far.
 	tableSlots int
 	liveness   int
@@ -245,6 +276,7 @@ type emitter struct {
 	scratch, maxScratch, maxArgs layout
 	scratchAt, argsAt            layout
 	starts                       []int // of blocks
+	loops                        map[any]token.Pos
 	fixups                       []fixup
 	stubs                        []stub
 }
@@ -309,6 +341,9 @@ func (c *compiler) compile(fn *ssa.Function) *function {
 	c.current = fn.Pos()
 	e := &emitter{compiler: c, placer: place(fn, c.layouts), src: fn, consts: map[string]int{}, texts: map[string]int{}}
 	e.out = &function{name: fn.Name()}
+	if !c.isLibrary(fn) {
+		e.loops = rangeLoops(fn)
+	}
 	e.pass()
 	n, p, t := len(e.out.consts), e.out.nils, len(e.out.strs)
 	kept := e.out.kept
@@ -815,7 +850,8 @@ func (e *emitter) gas(in ssa.Instruction) int64 {
 				if h := e.env.funcs[id]; h.op != opInvalid {
 					return h.gas
 				}
-				return gasSlots(n) // the host's price comes on top
+				// The host's price comes on top.
+				return gasSlots(n) + gasSlots(e.layouts.of(in.Type()).slots())
 			}
 		}
 		return gasCall + gasSlots(n)
@@ -823,9 +859,10 @@ func (e *emitter) gas(in ssa.Instruction) int64 {
 	return 1
 }
 
-// isInit recognises the calls that set up imported packages.
+// isInit recognises the calls that set up imported packages without anything to
+// set up.
 func (e *emitter) isInit(f *ssa.Function) bool {
-	return f.Pkg != e.main && f.Pkg != nil && f.Name() == "init" && f.Object() == nil
+	return f.Pkg != e.main && f.Pkg != nil && f.Name() == "init" && f.Object() == nil && !e.inits[f.Pkg.Pkg]
 }
 
 // isLibrary reports whether a function belongs to one of our packages.
@@ -857,11 +894,29 @@ func (e *emitter) observes(in ssa.Instruction) bool {
 
 func (e *emitter) charge(instrs []ssa.Instruction) {
 	var gas int64
+	var lines []lineGas
+	pos := e.pos
 	for _, in := range instrs {
-		gas += e.gas(in)
+		part := e.gas(in)
+		gas += part
+		e.setPos(&pos, in)
+		if part > 0 && !e.out.library {
+			line := int32(e.files.Position(pos).Line)
+			if n := len(lines); n > 0 && lines[n-1].line == line {
+				lines[n-1].gas += part
+			} else {
+				lines = append(lines, lineGas{line, part})
+			}
+		}
 		if e.observes(in) {
 			break
 		}
+	}
+	if len(lines) > 0 && gas <= math.MaxInt32 {
+		if e.out.stretches == nil {
+			e.out.stretches = map[int32][]lineGas{}
+		}
+		e.out.stretches[int32(len(e.out.code))] = lines
 	}
 	for gas > 0 {
 		part := min(gas, math.MaxInt32)
@@ -956,13 +1011,69 @@ func (e *emitter) edge(from, to *ssa.BasicBlock) {
 	e.moveAll(dst, src, cnt)
 }
 
+// rangeLoops finds the lines of range loops, because go/ssa gives no positions
+// to the instructions that count. The result has the blocks that start on such a
+// line, and instructions in the middle of other blocks.
+func rangeLoops(fn *ssa.Function) map[any]token.Pos {
+	if fn.Syntax() == nil {
+		return nil
+	}
+	var loops []token.Pos
+	ast.Inspect(fn.Syntax(), func(n ast.Node) bool {
+		if r, ok := n.(*ast.RangeStmt); ok {
+			loops = append(loops, r.Pos())
+		}
+		_, isFunc := n.(*ast.FuncLit)
+		return !isFunc || n == fn.Syntax()
+	})
+	var bodies []*ssa.BasicBlock // in the order of the loops
+	for _, b := range fn.Blocks {
+		if strings.HasPrefix(b.Comment, "range") && strings.HasSuffix(b.Comment, ".body") {
+			bodies = append(bodies, b)
+		}
+	}
+	if len(bodies) != len(loops) {
+		return nil // go/ssa has removed a loop that is never reached
+	}
+	found := map[any]token.Pos{}
+	for i, b := range bodies {
+		found[b] = loops[i]
+		if p := b.Preds[0]; strings.HasSuffix(p.Comment, ".loop") {
+			found[p] = loops[i]
+		}
+		for _, in := range b.Instrs {
+			phi, ok := in.(*ssa.Phi)
+			if !ok {
+				break
+			}
+			for _, v := range phi.Edges { // the counter of a loop over an integer
+				if add, ok := v.(*ssa.BinOp); ok && phi.Comment == "rangeint.iter" {
+					found[add] = loops[i]
+				}
+			}
+		}
+	}
+	return found
+}
+
+// setPos moves on to the position of an instruction. Those without one belong
+// to the instruction before them.
+func (e *emitter) setPos(pos *token.Pos, in ssa.Instruction) {
+	if at, ok := e.loops[in]; ok {
+		*pos = at
+	} else if _, isPhi := in.(*ssa.Phi); in.Pos().IsValid() && !isPhi {
+		*pos = in.Pos()
+	}
+}
+
 func (e *emitter) block(b, next *ssa.BasicBlock) {
+	if pos, ok := e.loops[b]; ok {
+		e.pos = pos
+	}
 	e.charge(b.Instrs)
 	for i, in := range b.Instrs {
 		e.scratch = layout{}
-		if in.Pos().IsValid() {
-			e.pos = in.Pos()
-		}
+		e.setPos(&e.pos, in)
 		switch in := in.(type) {
 		case *ssa.Jump:
 			to := b.Succs[0]
@@ -1682,10 +1793,14 @@ func (e *emitter) callee(f *ssa.Function) int {
 		h := e.env.funcs[host]
 		o, arg := h.call(host)
 		code := []instr{{op: o, imm: arg}, {op: opRet}}
-		if o != opHost {
-			code = append([]instr{{op: opGas, imm: int32(h.gas)}}, code...)
-		}
 		params, results := e.layouts.of(f.Signature.Params()), e.layouts.of(f.Signature.Results())
+		gas := gasSlots(results.slots())
+		if o != opHost {
+			gas = h.gas
+		}
+		if gas > 0 {
+			code = append([]instr{{op: opGas, imm: int32(gas)}}, code...)
+		}
 		e.todo = append(e.todo, nil)
 		e.prog.funcs = append(e.prog.funcs, &function{name: h.name, code: code, lines: make([]int32, len(code)), closureAt: -1,
 			frame: layout{max(params.n, results.n, 2), max(params.p, results.p, 1)}, library: true})

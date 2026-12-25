@@ -1,6 +1,6 @@
 # Gas VM v2: scripts are Go
 
-**Status:** phases 1 to 3 are done and passed their checks. See the results of [phase 1](#phase-1-results), [phase 2](#phase-2-results) and [phase 3](#phase-3-results). Phase 4 is next. Work on v2 happens on `main`, in `v2/`. The `1.x` branch keeps v1 for fixes and any 1.5 release.
+**Status:** phases 1 to 4 are done and passed their checks. See the results of [phase 1](#phase-1-results), [phase 2](#phase-2-results), [phase 3](#phase-3-results) and [phase 4](#phase-4-results). Phase 5 is next. Work on v2 happens on `main`, in `v2/`. The `1.x` branch keeps v1 for fixes and any 1.5 release.
 
 Numbers marked † come from throwaway experiments on 2026-12-25 (Go 1.24.0, `x/tools` v0.31.0, a busy Ryzen 7 7700X). Use them for scale, not as benchmarks.
 
@@ -144,7 +144,7 @@ One fixed price list for all games, so it is documented once. Games price only t
 
 ### The whole language page
 
-This is the draft. It should stay under 60 lines.
+This was the draft. [LANGUAGE.md](v2/LANGUAGE.md) is the real page, and a test keeps it under 60 lines.
 
 > **Scripts are Go.** If it compiles in Go and isn't listed here, it works here.
 >
@@ -236,7 +236,7 @@ func Enemies() []Unit { panic("host") }
 func Attack(id int) bool { panic("host") }
 ```
 
-The bodies are never run. They are there because `go build` rejects functions without one†.
+The game never runs the bodies. They are there because `go build` rejects functions without one†, and `gasvm run` uses them to play the game.
 
 **2. One type** whose methods have the same names:
 
@@ -255,7 +255,7 @@ var api string
 
 env, err := gasvm.NewEnv[*Bot](api, gasvm.Entry[func()]("Decide"))
 prog, err := env.Compile("bot.go", source)
-inst, err := prog.New(&Bot{world: w}, gasvm.Limits{Gas: 300_000, Memory: 1 << 20, State: 64 << 10})
+inst, err := prog.NewInstance(&Bot{world: w}, gasvm.Limits{Gas: 300_000, Memory: 1 << 20, State: 64 << 10})
 res, err := inst.Run(ctx, "Decide")
 ```
 
@@ -266,7 +266,7 @@ res, err := inst.Run(ctx, "Decide")
 | Friction | Answer |
 | --- | --- |
 | Writing each signature twice, in the file and as a method | Accepted. In return, one file gives types, docs, prices and editor support. |
-| Finding methods by name uses reflection, about 240 ns per call† | Too slow as the default: a whole host call takes 15 ns now, and 73 ns in v1. Phase 4 must use typed adapters such as `gasvm.F1((*Bot).HP)`, about 4 ns†, or generate them, and keep reflection for rare calls. |
+| Finding methods by name uses reflection, about 200 ns per call | Methods that take only ints, and return nothing, an int, a bool or a float64, are fast without any setup: 23 ns. Others get as fast with an option such as `gasvm.F1("Path", (*Bot).Path)`. |
 | Prices that depend on arguments | The method takes a `*gasvm.Call` first and calls `c.Charge(n)` before acting. This replaces `Quote`. |
 | Constants that differ per match, as in rts-agent | The API file is just a string, so generate it per match. |
 | Passing data across | Numbers, strings, arrays, slices and structs of them are copied and charged by size. Maps, pointers and functions can't cross. |
@@ -282,7 +282,7 @@ v2 lives in `v2/` with its own `go.mod`, as `github.com/rchen-dev/simple-gas-vm/
 | --- | --- |
 | Top-level script, `entry f()` | `func Decide()`, `func F()` |
 | `coord` | A struct in the API file |
-| `Config.Constants`, `Config.Tables` | `const` and `var` in the API file. Scripts can't assign to these. |
+| `Config.Constants`, `Config.Tables` | `const` and `var` in the API file. Each instance has its own copy. |
 | `mem(i)`, `set_mem(i, v)` | Package variables |
 | `HostFunc.Quote` | `c.Charge(n)` |
 | `HostFunc.Live` | A cheap function with a typed adapter |
@@ -316,7 +316,7 @@ Each phase ends with a check. If one fails, stop and rethink.
 **3. Make it safe. Done.** Memory caps, rollback, call depth, compile limits, saved bytecode with a verifier, and fuzzing.
 *Check:* none of the attacks above gets past the limits, and fuzzing finds no crash or hang.
 
-**4. Make it easy.** API file loading, method matching, typed adapters, `gasvm init`, `doc` and `run`, and the language page.
+**4. Make it easy. Done.** API file loading, method matching, typed adapters, `gasvm init`, `doc` and `run`, and the language page.
 *Check:* the v1 example takes no more host code than before, and the language page stays under 60 lines.
 
 **5. Port rts-agent.** It has benchmarks, neural nets and the most workarounds.
@@ -443,6 +443,56 @@ Loading a saved program is about 50 times faster than compiling it: 0.14 ms inst
 - Compiling can still use a few hundred MB for a hostile script. Go has no way to cap that from inside, so a public server should compile in a separate process.
 - Limits don't cover the time that a game's own functions take.
 - Writing to a two-dimensional array became about 10% slower.
+
+## Phase 4 results
+
+[v2/README.md](v2/README.md) shows how to add v2 to a game.
+
+| New | What it does |
+| --- | --- |
+| `NewEnv[*Bot](api, ...)` | Reads the API file and finds the method for each function. It reports all missing methods and wrong types at once. |
+| `Entry[func()]("Decide")` | Says which functions every script must have. |
+| `F0` to `F3`, `P0` to `P3` | Make calls of methods with unusual types fast. |
+| Slices, structs and arrays | Cross in both directions as copies. Slices cost gas and memory by their size. |
+| Methods, constants and variables in the API file | Work in scripts, such as `unit.Dist(other)`. |
+| `NewFake` | Runs scripts without the game, for the same gas. The bodies in the API file play the game. |
+| `Instance.Lines` | Gas for each source line. |
+| `gasvm init`, `doc`, `run` | Editor support, documentation, and trying out scripts. |
+
+**The check**
+
+- **Host code:** the v1 example takes 93 lines of Go and the v2 example 71, of which 9 are the API file. Scripts, comments and blank lines don't count.
+- **Language page:** 59 lines.
+
+**Speed**
+
+| Call of a game function | Time |
+| --- | --- |
+| Low-level `HostFunc` | 15 ns |
+| Method with only ints, or with an adapter | 23 ns |
+| Any other method | 205 ns |
+| Method that returns 64 positions, with an adapter | 0.6 µs, and 36 gas |
+
+The benchmarks of phase 3 have the same ratio to v1 as before.
+
+**How it is tested**
+
+- Values of every type cross in both directions, with and without adapters, and must come back equal and cost the same gas.
+- A folder made by `gasvm init` must pass `go vet`. It was also checked once with `gopls`, which editors use.
+- All fuzzers now have a game with every kind of value. They ran 2.8 million changed sources, 3.9 million changed saved files, 94,000 mixed scripts and 257,000 forged programs. Nothing was found after the fixes below.
+
+**Bugs found on the way**
+
+- `Load` from phase 3 rejected valid programs with a loop that starts with a game call. Fixed.
+- A forged program could crash the host while values were copied. Fixed: it now ends the run with `ErrInternal`.
+
+**Known gaps**
+
+- The copying uses `unsafe`, to avoid reflection for each value. Offsets and types come from `reflect`, once for each method.
+- Programs get larger. The v2 example is 8.1 MB and the v1 example 3.4 MB.
+- Matching methods by name makes Go's linker keep all exported methods of the program.
+- Gas for each line needs a program that was compiled, not loaded.
+- `gasvm run` can only pass ints, floats, bools and strings as arguments.
 
 ## Decisions to confirm
 

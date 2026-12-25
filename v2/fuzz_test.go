@@ -34,7 +34,7 @@ func fuzzSources(f *testing.F) (sources []string) {
 			sources = append(sources, "package bot\n"+source)
 		}
 	}
-	return append(sources, "package bot\n"+stateScript)
+	return append(sources, "package bot\n"+stateScript, "package bot\n"+unitScript)
 }
 
 // FuzzCompile compiles and runs whatever it gets. Nothing may crash, hang, or
@@ -43,10 +43,7 @@ func FuzzCompile(f *testing.F) {
 	for _, s := range fuzzSources(f) {
 		f.Add(s)
 	}
-	env, err := New()
-	if err != nil {
-		f.Fatal(err)
-	}
+	env := testEnv(f)
 	f.Fuzz(func(t *testing.T, source string) {
 		if len(source) < 50_000 {
 			tryScript(t, env, source)
@@ -68,7 +65,7 @@ func tryScript(t *testing.T, env *Env, source string) bool {
 		return false
 	}
 	loaded := reload(t, env, program)
-	in, err := loaded.NewInstance(nil, Limits{Gas: 50_000, Memory: 1 << 20, State: 1 << 26})
+	in, err := loaded.NewInstance(testHost(), Limits{Gas: 50_000, Memory: 1 << 20, State: 1 << 26})
 	if errors.Is(err, ErrInternal) {
 		t.Fatalf("%v\n%s", err, source)
 	}
@@ -102,10 +99,7 @@ var mixed = flag.Int("mixed", 5000, "how many scripts TestMixed makes")
 // TestMixed swaps parts of the same kind between scripts. Many of the results
 // compile, unlike what FuzzCompile makes.
 func TestMixed(t *testing.T) {
-	env, err := New()
-	if err != nil {
-		t.Fatal(err)
-	}
+	env := testEnv(t)
 	parts := map[string][]string{}
 	kind := func(n ast.Node) string {
 		switch n := n.(type) {
@@ -157,7 +151,7 @@ func TestMixed(t *testing.T) {
 			sources = append(sources, "package bot\n"+runAttacks[name])
 		}
 	}
-	sources = append(sources, "package bot\n"+stateScript)
+	sources = append(sources, "package bot\n"+stateScript, "package bot\n"+unitScript)
 	for _, path := range []string{"internal/golden/golden.go", "internal/golden/lang/lang.go"} {
 		source, err := os.ReadFile(path)
 		if err != nil {
@@ -218,10 +212,7 @@ var mixSeed = flag.Int("mixseed", 1, "seed of TestMixed")
 
 // FuzzLoad reads damaged programs whose checksum is right.
 func FuzzLoad(f *testing.F) {
-	env, err := New()
-	if err != nil {
-		f.Fatal(err)
-	}
+	env := testEnv(f)
 	for _, s := range fuzzSources(f) {
 		if program, err := env.Compile("bot.go", s); err == nil {
 			data := program.Save()
