@@ -65,13 +65,24 @@ func tryScript(t *testing.T, env *Env, source string) bool {
 		return false
 	}
 	loaded := reload(t, env, program)
-	in, err := loaded.NewInstance(testHost(), Limits{Gas: 50_000, Memory: 1 << 20, State: 1 << 26})
+	limits := Limits{Gas: 50_000, Memory: 1 << 20, State: 1 << 26}
+	in, err := loaded.NewInstance(testHost(), limits)
 	if errors.Is(err, ErrInternal) {
 		t.Fatalf("%v\n%s", err, source)
 	}
 	if err != nil {
 		return true
 	}
+	other, err := program.NewInstance(testHost(), limits)
+	if err != nil {
+		t.Fatalf("only the loaded program works: %v\n%s", err, source)
+	}
+	same := func(after string) {
+		if in.Hash() != other.Hash() {
+			t.Fatalf("the loaded program has another state after %s\n%s", after, source)
+		}
+	}
+	same("setup")
 	for name, e := range loaded.entries {
 		args := make([]any, len(e.params))
 		for i, kind := range e.params {
@@ -87,6 +98,8 @@ func tryScript(t *testing.T, env *Env, source string) bool {
 		if _, err := in.Run(context.Background(), name, args...); errors.Is(err, ErrInternal) {
 			t.Fatalf("%s: %v\n%s", name, err, source)
 		}
+		other.Run(context.Background(), name, args...)
+		same(name)
 	}
 	if d := time.Since(start); d > 10*time.Second {
 		t.Fatalf("took %v", d)

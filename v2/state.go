@@ -91,6 +91,7 @@ func (i *Instance) commit() error {
 	if len(i.log) == 0 && !i.relinked {
 		return nil
 	}
+	i.hashed = false
 	state := i.state
 	if i.relinked {
 		// There may be new objects, and old ones may be gone.

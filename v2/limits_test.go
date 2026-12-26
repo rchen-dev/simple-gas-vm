@@ -12,7 +12,7 @@ import (
 	"github.com/rchen-dev/simple-gas-vm/v2/internal/golden"
 )
 
-func instance(t *testing.T, limits Limits, source string, packages ...Package) *Instance {
+func instance(t testing.TB, limits Limits, source string, packages ...Package) *Instance {
 	t.Helper()
 	env, err := New(packages...)
 	if err != nil {

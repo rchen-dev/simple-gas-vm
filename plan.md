@@ -457,6 +457,7 @@ Loading a saved program is about 50 times faster than compiling it: 0.14 ms inst
 | Methods, constants and variables in the API file | Work in scripts, such as `unit.Dist(other)`. |
 | `NewFake` | Runs scripts without the game, for the same gas. The bodies in the API file play the game. |
 | `Instance.Lines` | Gas for each source line. |
+| `Instance.Hash` | A number for all that a script remembers, for games that compare the state of two runs. rts-agent needs it. |
 | `gasvm init`, `doc`, `run` | Editor support, documentation, and trying out scripts. |
 
 **The check**

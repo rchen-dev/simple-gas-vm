@@ -112,6 +112,7 @@ func tryForged(t *testing.T, p *Program) {
 			if res.GasUsed < 0 || res.GasUsed > limits.Gas || res.MemoryUsed < 0 || res.MemoryUsed > limits.Memory {
 				t.Errorf("%s used %d gas and %d bytes", name, res.GasUsed, res.MemoryUsed)
 			}
+			in.Hash() // must not panic
 			if in.State() > limits.State {
 				t.Errorf("%s left %d bytes", name, in.State())
 			}

@@ -20,6 +20,7 @@ type object struct {
 	seen    uint64 // the last round of Instance.reach that found the object
 	singles int8   // writes that were logged one by one
 	fixed   bool   // a constant, which must never change
+	id      uint32 // the number of the object during Instance.digest
 }
 
 const (
@@ -84,6 +85,8 @@ type Instance struct {
 	round    uint64
 	next     []*object
 	running  bool
+	hash     uint64 // see Hash
+	hashed   bool   // hash is up to date
 
 	// Log receives what the script passes to gas.Log. It may be nil.
 	Log func(text string)

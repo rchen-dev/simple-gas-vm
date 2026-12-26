@@ -107,7 +107,7 @@ func TestRollback(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return fmt.Sprint(res.Values, in.State())
+		return fmt.Sprint(res.Values, in.State(), in.Hash())
 	}
 	failed := 0
 	for i := range 4000 {
@@ -154,6 +154,9 @@ func TestRollback(t *testing.T) {
 		if i%10 == 0 {
 			if x, y := digest(good), digest(tried); x != y {
 				t.Fatalf("step %d, op %d: %s and %s", i, op, x, y)
+			}
+			if h := good.Hash(); h != good.digest() || h != tried.digest() {
+				t.Fatalf("step %d, op %d: the hash is out of date", i, op)
 			}
 			if size := good.reach(); size != good.State() {
 				t.Fatalf("step %d, op %d: the state is %d bytes, not %d", i, op, size, good.State())

@@ -56,6 +56,7 @@ The [example](examples/decision/main.go) is a whole program.
 - **Fast calls:** a call takes about 25 ns if it only uses ints, and may return a bool or float64. Others take about 200 ns, or as little as the first kind with an option such as `gasvm.F1("Path", (*Bot).Path)`.
 - **Methods, constants and variables** in the API file work in scripts. The file is a string, so a game can also generate one for each match.
 - **Replays:** keep `program.Save()`, not the source. Take source from players, not saved programs.
+- **Checking that two machines agree:** `instance.Hash()` stands for everything the script remembers between runs. Mix it into the hash of your game state.
 - **Public servers:** compile in a separate process with a timeout and a memory limit.
 
 ## For script authors
