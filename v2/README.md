@@ -16,12 +16,12 @@ type Unit struct{ ID, HP int }
 
 // Enemies lists the enemies in sight.
 //
-//gas:20
+//gas:60
 func Enemies() []Unit { panic("host") }
 
 // Attack orders an attack. It reports whether the order was accepted.
 //
-//gas:5
+//gas:20
 func Attack(id int) bool { panic("host") }
 ```
 
@@ -51,13 +51,27 @@ The [example](examples/decision/main.go) is a whole program.
 ## Good to know
 
 - **What can cross:** numbers, bools, strings, and arrays, slices and structs of these. They are copied, and slices cost gas and memory by their size.
-- **Prices that depend on arguments:** give the method a `*gasvm.Call` before its other parameters, and call `Charge` before doing the work.
-- **Errors:** a method may return an `error` last, which ends the run.
+- **Prices:** see [below](#what-a-price-has-to-cover). For one that depends on the arguments, give the method a `*gasvm.Call` before its other parameters, and call `Charge` before doing the work. If it returns an error, the run ends after the method, so just return.
+- **Errors:** a method can end the run with `Call.Fail(err)`. It may also return an `error` last, but such calls are slow.
+- **Setting up:** the values of a script's package variables are worked out in `NewInstance`, before the game begins. Using the game's functions there is an error.
+- **Sections in the reference:** a comment that starts with `# Title` and has an empty line after it begins a section of `gasvm doc`.
 - **Fast calls:** a call takes about 25 ns if it only uses ints, and may return a bool or float64. Others take about 200 ns, or as little as the first kind with an option such as `gasvm.F1("Path", (*Bot).Path)`.
 - **Methods, constants and variables** in the API file work in scripts. The file is a string, so a game can also generate one for each match.
 - **Replays:** keep `program.Save()`, not the source. Take source from players, not saved programs.
 - **Checking that two machines agree:** `instance.Hash()` stands for everything the script remembers between runs. Mix it into the hash of your game state.
 - **Public servers:** compile in a separate process with a timeout and a memory limit.
+
+## What a price has to cover
+
+A script's own code takes about 1.4 ns for each gas. If a call takes longer than its price says, scripts can use more time than their budget is meant to allow. So a price should be the time of the call and of the method's work, in ns, divided by 1.4:
+
+| Call | Time without the method's work | Gas |
+| --- | --- | --- |
+| Only ints, with a bool or float64 as the result | 20 ns | 15 |
+| Structs, with an adapter | 55 ns | 40 |
+| Without an adapter | 200 to 600 ns | 150 to 450 |
+
+A function without a `//gas` line costs 15. The times are from a Ryzen 7 7700X. Measure your own methods with a script that calls them in a loop.
 
 ## For script authors
 

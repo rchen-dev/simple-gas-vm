@@ -1759,6 +1759,9 @@ func (e *emitter) call(in *ssa.Call, to layout) {
 		i.op, i.c, i.e = opCallV, s(v.n), s(v.p)
 	} else if id, ok := e.env.hosts[f.Object()]; ok {
 		i.op, i.imm = e.env.funcs[id].call(id)
+		if i.op == opHost && e.src == e.main.Func("init") {
+			e.failf("%s: %v", e.env.funcs[id].name, errSetup)
+		}
 	} else {
 		i.op, i.imm = opCall, int32(e.callee(f))
 	}

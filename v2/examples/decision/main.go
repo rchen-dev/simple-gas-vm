@@ -80,7 +80,7 @@ func main() {
 		log.Fatal(err)
 	}
 	for _, e := range []*entity{{name: "scout", scout: true}, {name: "regular"}} {
-		bot, err := program.NewInstance(e, gasvm.Limits{Gas: 50, Memory: 1 << 10})
+		bot, err := program.NewInstance(e, gasvm.Limits{Gas: 200, Memory: 1 << 10})
 		if err != nil {
 			log.Fatal(err)
 		}

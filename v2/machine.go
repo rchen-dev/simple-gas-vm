@@ -85,6 +85,7 @@ type Instance struct {
 	round    uint64
 	next     []*object
 	running  bool
+	setup    bool   // package variables are being set up
 	hash     uint64 // see Hash
 	hashed   bool   // hash is up to date
 
@@ -124,6 +125,7 @@ type Call struct {
 	n       []uint64
 	p       []*object
 	copying bool // see param.read
+	failed  error
 }
 
 // String returns the string whose parts are at n in the numbers and at p in the
@@ -153,18 +155,30 @@ func (c *Call) SetBool(i int, v bool)       { c.n[i] = b2u(v) }
 // GasLeft is what remains of the budget.
 func (c *Call) GasLeft() int64 { return c.fuel }
 
-// Charge takes gas for work that depends on the arguments. Charge before
-// acting, and return the error if there is one.
+// Charge takes gas for work that depends on the arguments. If there is not
+// enough, it returns an error, and the run ends as soon as the host function
+// returns, whatever that returns. So charge before acting, and do nothing after
+// an error. To find out what the script can afford, use GasLeft.
 func (c *Call) Charge(gas int64) error {
 	if gas < 0 || gas > c.fuel {
+		c.Fail(ErrOutOfGas)
 		return ErrOutOfGas
 	}
 	c.fuel -= gas
 	return nil
 }
 
+// Fail ends the run with an error as soon as the host function returns. Its
+// results do not matter then. Only the first error counts.
+func (c *Call) Fail(err error) {
+	if c.failed == nil {
+		c.failed = err
+	}
+}
+
 // NewInstance sets up the package variables of a script. host is what host
-// functions find in Call.Host.
+// functions find in Call.Host. Setting up cannot call host functions, because
+// the game may not be ready for them.
 func (p *Program) NewInstance(host any, limits Limits) (*Instance, error) {
 	host, err := p.host.accept(host)
 	if err != nil {
@@ -189,12 +203,15 @@ func (p *Program) NewInstance(host any, limits Limits) (*Instance, error) {
 			i.globals.p[h.p] = i.globals
 		}
 	}
-	i.globals.open, i.relinked = p.globals, true
+	i.globals.open, i.relinked, i.setup = p.globals, true, true
 	if _, err := i.run(context.Background(), p.init, nil, nil, output{}); err != nil {
 		return nil, err
 	}
+	i.setup = false
 	return i, nil
 }
+
+var errSetup = errors.New("package variables are set up before the game begins, so they cannot use its functions")
 
 // Run calls an exported function of the script. Arguments must have the basic
 // types that the function declares.
@@ -610,6 +627,10 @@ loop:
 			q = (*[window]*object)(m.p[pb:])
 		case opHost:
 			h := &hosts[i.imm]
+			if in.setup {
+				err = fmt.Errorf("%s: %w", h.name, errSetup)
+				break loop
+			}
 			if fuel -= h.gas; fuel < 0 {
 				fuel += h.gas
 				if fuel, reserve, err = recharge(ctx, h.gas, fuel, reserve); err != nil {
@@ -622,6 +643,9 @@ loop:
 			m.inHost = true
 			err = h.run(c)
 			m.inHost = false
+			if err == nil {
+				err = c.failed
+			}
 			if err != nil {
 				fuel, reserve = c.fuel, 0
 				err = fmt.Errorf("%s: %w", h.name, err)

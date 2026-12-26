@@ -507,8 +507,8 @@ func helper()
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"# Package game\n\nPackage game is what a bot can see.\n", "### Attack: 5 gas\n\n```go\nfunc Attack(id int) bool\n```\n\nAttack orders an attack.\n",
-		"### Wait: 1 gas", "ID int // never changes", "```go\nfunc (u Unit) Dist() float64\n```\n\nDist is far."} {
+	for _, want := range []string{"# Package game\n\nPackage game is what a bot can see.\n", "- `Attack(id int) bool` (5 gas): Orders an attack.\n",
+		"- `Wait()` (15 gas)\n", "ID int // never changes", "- `(u Unit) Dist() float64`: Is far."} {
 		if !strings.Contains(page, want) {
 			t.Errorf("%q is not in\n%s", want, page)
 		}

@@ -27,7 +27,7 @@ import (
 // their size.
 //
 // A method may have a *Call before its other parameters, to charge more gas, and
-// an error after its results, which ends the run.
+// an error after its results, which ends the run. Call.Fail does that too.
 //
 // Methods and variables in the file work as in a script. Each instance has its
 // own copy of the variables.
@@ -247,14 +247,15 @@ func adapt(name string, f any, bind func(in, out []param) HostFunc) Option {
 	return func(o *options) { o.adapters[name] = &adapter{reflect.TypeOf(f), bind} }
 }
 
-// F0 to F3 make calls of a method with that many parameters and one result much
-// faster, and P0 to P3 do so for methods without a result:
+// F0 to F4 make calls of a method with that many parameters and one result much
+// faster, and P0 to P4 do so for methods without a result:
 //
 //	gasvm.F1("Path", (*Bot).Path)
 //
 // Without them, a call takes about 0.2 microseconds more, unless all
 // parameters and the result are ints, or the result is a bool or float64. A
-// *Call counts as a parameter, and an error as a result.
+// *Call counts as a parameter, and an error as a result. Methods that can fail
+// are faster if they use Call.Fail instead of returning an error.
 func F0[H, R any](name string, f func(H) R) Option {
 	return adapt(name, f, func(_, out []param) HostFunc {
 		return func(c *Call) error {
@@ -304,6 +305,24 @@ func F3[H, A, B, C, R any](name string, f func(H, A, B, C) R) Option {
 				return err
 			}
 			r := f(c.Host.(H), a, b, d)
+			return out[0].write(c, unsafe.Pointer(&r))
+		}
+	})
+}
+
+// F4 is explained at F0.
+func F4[H, A, B, C, D, R any](name string, f func(H, A, B, C, D) R) Option {
+	return adapt(name, f, func(in, out []param) HostFunc {
+		return func(c *Call) error {
+			var a A
+			var b B
+			var d C
+			var e D
+			if err := errors.Join(in[0].read(c, unsafe.Pointer(&a)), in[1].read(c, unsafe.Pointer(&b)), in[2].read(c, unsafe.Pointer(&d)),
+				in[3].read(c, unsafe.Pointer(&e))); err != nil {
+				return err
+			}
+			r := f(c.Host.(H), a, b, d, e)
 			return out[0].write(c, unsafe.Pointer(&r))
 		}
 	})
@@ -361,6 +380,24 @@ func P3[H, A, B, C any](name string, f func(H, A, B, C)) Option {
 	})
 }
 
+// P4 is explained at F0.
+func P4[H, A, B, C, D any](name string, f func(H, A, B, C, D)) Option {
+	return adapt(name, f, func(in, _ []param) HostFunc {
+		return func(c *Call) error {
+			var a A
+			var b B
+			var d C
+			var e D
+			if err := errors.Join(in[0].read(c, unsafe.Pointer(&a)), in[1].read(c, unsafe.Pointer(&b)), in[2].read(c, unsafe.Pointer(&d)),
+				in[3].read(c, unsafe.Pointer(&e))); err != nil {
+				return err
+			}
+			f(c.Host.(H), a, b, d, e)
+			return nil
+		}
+	})
+}
+
 // quick returns the adapter for a method with a common type, or nil.
 func quick[H any](f any) *adapter {
 	var o Option
@@ -371,6 +408,14 @@ func quick[H any](f any) *adapter {
 		o = P1("", f)
 	case func(H, int, int):
 		o = P2("", f)
+	case func(H, *Call, int) int:
+		o = F2("", f)
+	case func(H, *Call, int) bool:
+		o = F2("", f)
+	case func(H, *Call, int, int) int:
+		o = F3("", f)
+	case func(H, *Call, int, int) bool:
+		o = F3("", f)
 	case func(H) int:
 		o = F0("", f)
 	case func(H) bool:

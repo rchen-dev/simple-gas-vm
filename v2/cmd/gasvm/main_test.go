@@ -57,7 +57,7 @@ func TestCommand(t *testing.T) {
 	run("result: 3\n", "run", "-n", "3", bot)
 	run(" | \truns++\n         5 | \tgas.Log(\"hi\")\n", "run", "-gas", bot)
 	run("result: 5.5\n", "run", "-api", apiPath, bot, "Add", "1", "1.5", "true", "abc")
-	run("### Enemies: 20 gas", "doc", apiPath)
+	run("- `Enemies() []Unit` (20 gas)", "doc", apiPath)
 	run("# Script language", "doc")
 
 	for _, args := range [][]string{nil, {"what"}, {"init"}, {"run"}} {

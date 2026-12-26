@@ -495,6 +495,20 @@ The benchmarks of phase 3 have the same ratio to v1 as before.
 - Gas for each line needs a program that was compiled, not loaded.
 - `gasvm run` can only pass ints, floats, bools and strings as arguments.
 
+## Phase 5 findings
+
+The port of rts-agent is under way. Its first findings, and what changed in v2:
+
+| Finding | Now |
+| --- | --- |
+| Methods that return an error are ten times slower | A failed `Charge` ends the run by itself, and `Call.Fail` does so for other errors. Neither needs an error result. Methods with a `*Call` and one or two ints are fast without an adapter. |
+| Adapters end at three parameters | `F4` and `P4` |
+| Calls cost less gas than they take time | The default price is 15 instead of 1, and the README says what a price has to cover. |
+| Package variables can call the game before it begins | An error, when compiling if the call is in the variable's own value, and otherwise in `NewInstance`. |
+| The reference is long and has no groups | One line for each function, and sections. That of rts-agent went from 1,558 to 372 lines. |
+
+Compiling takes 10 to 15 times as long as in v1, 23 ms for the largest script. That stays as it is, because a program is compiled once and can be saved.
+
 ## Decisions to confirm
 
 The plan assumes the first option in each row.

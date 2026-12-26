@@ -59,13 +59,18 @@ type HostFunc func(c *Call) error
 
 // Package is a package that the host offers to scripts. Source is Go source
 // that declares its constants, types and functions. Function bodies are
-// ignored, but methods and variables work as in a script. A line "//gas:20" in the comment of a function sets its price,
-// which is 1 otherwise.
+// ignored, but methods and variables work as in a script. A line "//gas:20" in
+// the comment of a function sets its price, which is DefaultPrice otherwise.
 type Package struct {
 	Path   string
 	Source string
 	Funcs  map[string]HostFunc
 }
+
+// DefaultPrice is the gas for a call of a host function that names no price. It
+// covers the time of the call itself, compared to a script's own arithmetic. A
+// price in the API file replaces it, so it should cover that time as well.
+const DefaultPrice = 15
 
 // Env is what scripts are compiled against. It is safe for concurrent use.
 type Env struct {
@@ -361,7 +366,7 @@ func price(doc *ast.CommentGroup) (int64, error) {
 			}
 		}
 	}
-	return 1, nil
+	return DefaultPrice, nil
 }
 
 // Import implements types.Importer.
