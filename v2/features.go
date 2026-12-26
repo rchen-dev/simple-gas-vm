@@ -38,7 +38,7 @@ var features = []feature{
 		covers: "complex64 complex128 complex real imag", example: "x := 1i; _ = x"},
 	{name: "uintptr", missing: true, instead: "uint64",
 		covers: "uintptr", example: "var x uintptr; _ = x"},
-	{name: "print and println", missing: true, instead: "gas.Log",
+	{name: "print and println", missing: true, instead: "gas.Log, if the game shows it",
 		covers: "print println", example: "println(1)"},
 
 	// Available.

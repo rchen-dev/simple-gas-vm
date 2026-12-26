@@ -115,6 +115,73 @@ func Contains[S ~[]E, E comparable](s S, v E) bool { return Index(s, v) >= 0 }
 // ContainsFunc reports whether f is true for an element of s.
 func ContainsFunc[S ~[]E, E any](s S, f func(E) bool) bool { return IndexFunc(s, f) >= 0 }
 
+// Equal reports whether a and b have the same length and equal elements.
+func Equal[S ~[]E, E comparable](a, b S) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// Clone returns a copy of s.
+func Clone[S ~[]E, E any](s S) S {
+	if s == nil {
+		return nil
+	}
+	c := make(S, len(s))
+	copy(c, s)
+	return c
+}
+
+// Concat returns a new slice with the elements of all the lists.
+func Concat[S ~[]E, E any](lists ...S) S {
+	size := 0
+	for _, s := range lists {
+		size += len(s)
+	}
+	if size == 0 {
+		return nil
+	}
+	all := make(S, 0, size)
+	for _, s := range lists {
+		all = append(all, s...)
+	}
+	return all
+}
+
+// Insert puts v before s[i] and returns the longer slice. Like append, it uses
+// the array of s if there is room.
+func Insert[S ~[]E, E any](s S, i int, v ...E) S {
+	tail := s[i:]
+	if len(v) == 0 {
+		return s
+	}
+	if len(s)+len(v) <= cap(s) {
+		v = Clone(v) // it may be a part of s, which is about to move
+	}
+	s = append(s, v...)
+	copy(s[i+len(v):], tail)
+	copy(s[i:], v)
+	return s
+}
+
+// Delete removes s[i:j] and returns the shorter slice. It moves the elements
+// after them within s, and clears what is left over at the end.
+func Delete[S ~[]E, E any](s S, i, j int) S {
+	_ = s[i:j:len(s)]
+	if i == j {
+		return s
+	}
+	rest := append(s[:i], s[j:]...)
+	clear(s[len(rest):])
+	return rest
+}
+
 // Reverse reverses the order of the elements.
 func Reverse[S ~[]E, E any](s S) {
 	for i, j := 0, len(s)-1; i < j; i, j = i+1, j-1 {

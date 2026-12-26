@@ -89,7 +89,8 @@ type Instance struct {
 	hash     uint64 // see Hash
 	hashed   bool   // hash is up to date
 
-	// Log receives what the script passes to gas.Log. It may be nil.
+	// Log receives what the script passes to gas.Log. If it is nil, the text is
+	// lost, and the author of the script does not learn why.
 	Log func(text string)
 	// Dense sees every call of nn.Dense, and may change its output. It is for
 	// tools that train nets. Leave it nil where results must be reproducible.

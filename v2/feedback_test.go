@@ -3,6 +3,8 @@ package gasvm
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -214,11 +216,11 @@ Twice.
 
       p := game.Pos(1)
 
+Coord is a place.
+
 ~~~go
 type Coord struct{ X, Y int }
 ~~~
-
-Coord is a place.
 
 - ~(p Coord) Add(q Coord) Coord~: Adds.
 - ~(p Coord) Neg() Coord~
@@ -229,5 +231,107 @@ Coord is a place.
 `
 	if page != strings.ReplaceAll(want, "~", "`") {
 		t.Errorf("got\n%s", page)
+	}
+}
+
+// TestSlicesLikeGo makes the same changes with Go's package slices and
+// with ours. Slices that share an array show whether elements move alike.
+func TestSlicesLikeGo(t *testing.T) {
+	const script = `
+import "slices"
+func Insert(n, room, i, from, to int) string {
+	s := make([]int, n, n+room)
+	for k := range s { s[k] = k + 1 }
+	r := slices.Insert(s, i, s[from:to]...)
+	return text(r, s[:cap(s)])
+}
+func text(a, b []int) string {
+	t := ""
+	for _, v := range a { t += strconv.Itoa(v) + " " }
+	t += "|"
+	for _, v := range b { t += " " + strconv.Itoa(v) }
+	return t
+}
+func Delete(n, i, j int) string {
+	s := make([]int, n)
+	for k := range s { s[k] = k + 1 }
+	return text(slices.Delete(s, i, j), s)
+}
+func Rest() string {
+	var none []int
+	a, b := []string{"a", "b"}, []string{"c"}
+	c := slices.Clone(a)
+	c[0] = "x"
+	nan := []float64{math.NaN()}
+	switch {
+	case slices.Clone(none) != nil || slices.Clone([]int{}) == nil: return "clone nil"
+	case a[0] != "a" || !slices.Equal(c, []string{"x", "b"}): return "clone"
+	case !slices.Equal(none, []int{}) || slices.Equal(a, b) || slices.Equal(a, c) || slices.Equal(nan, nan): return "equal"
+	case slices.Concat[[]int]() != nil || slices.Concat(none, []int{}) != nil: return "concat nil"
+	case !slices.Equal(slices.Concat(a, nil, b, a), []string{"a", "b", "c", "a", "b"}): return "concat"
+	case !slices.Equal(slices.Insert(b, 0, "y", "z"), []string{"y", "z", "c"}): return "insert"
+	}
+	return ""
+}
+`
+	in := instance(t, roomy, strings.Replace(script, `import "slices"`, `import ("slices"; "math"; "strconv")`, 1))
+	run := func(name string, args ...any) (string, bool) {
+		res, err := in.Run(context.Background(), name, args...)
+		if err != nil {
+			return "", false
+		}
+		return fmt.Sprint(res.Values...), true
+	}
+	try := func(f func() (a, b []int)) (got string, ok bool) {
+		defer func() {
+			if recover() != nil {
+				got, ok = "", false
+			}
+		}()
+		a, b := f()
+		var t strings.Builder
+		for _, v := range a {
+			fmt.Fprint(&t, v, " ")
+		}
+		t.WriteString("|")
+		for _, v := range b {
+			fmt.Fprint(&t, " ", v)
+		}
+		return t.String(), true
+	}
+	count := func(n int) []int {
+		s := make([]int, n)
+		for k := range s {
+			s[k] = k + 1
+		}
+		return s
+	}
+	for n := range 5 {
+		for i := -1; i <= n+1; i++ {
+			for j := -1; j <= n+1; j++ {
+				want, ok := try(func() ([]int, []int) { s := count(n); return slices.Delete(s, i, j), s })
+				if got, fine := run("Delete", n, i, j); got != want || fine != ok {
+					t.Errorf("Delete(%d, %d, %d): got %s %v, want %s %v", n, i, j, got, fine, want, ok)
+				}
+			}
+		}
+		for room := range 5 {
+			for i := -1; i <= n+1; i++ {
+				for from := range n + 1 {
+					for to := from; to <= n; to++ {
+						want, ok := try(func() ([]int, []int) {
+							s := append(make([]int, 0, n+room), count(n)...)
+							return slices.Insert(s, i, s[from:to]...), s[:cap(s)]
+						})
+						if got, fine := run("Insert", n, room, i, from, to); got != want || fine != ok {
+							t.Errorf("Insert(%d, %d, %d, %d, %d): got %s %v, want %s %v", n, room, i, from, to, got, fine, want, ok)
+						}
+					}
+				}
+			}
+		}
+	}
+	if got, ok := run("Rest"); got != "" || !ok {
+		t.Errorf("got %q %v", got, ok)
 	}
 }

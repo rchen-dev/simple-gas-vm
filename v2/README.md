@@ -53,6 +53,8 @@ The [example](examples/decision/main.go) is a whole program.
 - **What can cross:** numbers, bools, strings, and arrays, slices and structs of these. They are copied, and slices cost gas and memory by their size.
 - **Prices:** see [below](#what-a-price-has-to-cover). For one that depends on the arguments, give the method a `*gasvm.Call` before its other parameters, and call `Charge` before doing the work. If it returns an error, the run ends after the method, so just return.
 - **Errors:** a method can end the run with `Call.Fail(err)`. It may also return an `error` last, but such calls are slow.
+- **Text from scripts:** set `Instance.Log` to receive what a script passes to `gas.Log`, and show it to the author. Without it, the text is lost.
+- **Failed runs** change nothing in the script's package variables, unless you set `Limits.KeepFailed`. If you do, say so in your game's reference, because the language page only says that games may differ.
 - **Setting up:** the values of a script's package variables are worked out in `NewInstance`, before the game begins. Using the game's functions there is an error.
 - **Sections in the reference:** a comment that starts with `# Title` and has an empty line after it begins a section of `gasvm doc`.
 - **Fast calls:** a call takes about 25 ns if it only uses ints, and may return a bool or float64. Others take about 200 ns, or as little as the first kind with an option such as `gasvm.F1("Path", (*Bot).Path)`.

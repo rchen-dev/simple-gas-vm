@@ -109,7 +109,7 @@ The check is a few lines: reject type parameters on any script function or type.
 | Package | 2.0 |
 | --- | --- |
 | `math` | Common functions, computed identically on every CPU |
-| `slices` | `Sort`, `SortFunc`, `Contains`, `Index`, `IndexFunc`, `Reverse`, `Min`, `Max` |
+| `slices` | `Sort`, `SortFunc`, `Contains`, `Index`, `IndexFunc`, `Reverse`, `Min`, `Max`, `Clone`, `Equal`, `Concat`, `Insert`, `Delete` |
 | `strings` | `Contains`, `HasPrefix`, `HasSuffix`, `Index`, `Split`, `Join`, `Repeat` |
 | `strconv` | `Itoa`. `Atoi` returns an `error`, so it waits for interfaces. |
 | `gas` | `Left()`, `Log(string)` |
@@ -506,6 +506,11 @@ The port of rts-agent is under way. Its first findings, and what changed in v2:
 | Calls cost less gas than they take time | The default price is 15 instead of 1, and the README says what a price has to cover. |
 | Package variables can call the game before it begins | An error, when compiling if the call is in the variable's own value, and otherwise in `NewInstance`. |
 | The reference is long and has no groups | One line for each function, and sections. That of rts-agent went from 1,558 to 372 lines. |
+| `slices.Clone` and others are missing | `Clone`, `Equal`, `Concat`, `Insert` and `Delete` |
+| The language page is wrong with `KeepFailed` | It says that the game may differ. |
+| `gas.Log` looks like it works where the game ignores it | The page has the signatures of `gas` and `nn`, and says that the game decides where the text appears. |
+| Comments on constants and types come after them in the reference | They come first. |
+| A bot can't be split into files, and bots can't share code | Left out. One file is easier to submit, save and hand to an AI, and the limits don't depend on it. |
 
 Compiling takes 10 to 15 times as long as in v1, 23 ms for the largest script. That stays as it is, because a program is compiled once and can be saved.
 

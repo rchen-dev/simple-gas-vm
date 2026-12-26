@@ -83,7 +83,7 @@ func Reference(api string) (string, error) {
 			}
 			text := "```go\n" + code.String() + "\n```\n"
 			if doc := d.Doc.Text(); doc != "" {
-				text += "\n" + doc
+				text = doc + "\n" + text
 			}
 			last.add(text, false)
 		}

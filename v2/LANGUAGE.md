@@ -39,19 +39,19 @@ func Decide() {
 | Range over functions | range over a slice |
 | Complex numbers | two floats |
 | Uintptr | uint64 |
-| Print and println | gas.Log |
+| Print and println | gas.Log, if the game shows it |
 
 ## Packages, and what they have
 
 - `math`: `Abs`, `Acos`, `Asin`, `Atan`, `Atan2`, `Ceil`, `Cos`, `Exp`, `Floor`, `Hypot`, `Inf`, `IsInf`, `IsNaN`, `Log`, `Max`, `Min`, `Mod`, `NaN`, `Pow`, `Round`, `Sin`, `Sqrt`, `Tan`, `Tanh`, `Trunc`, and the usual constants
-- `slices`: `Contains`, `ContainsFunc`, `Index`, `IndexFunc`, `Max`, `Min`, `Reverse`, `Sort`, `SortFunc`, `SortStableFunc`
+- `slices`: `Clone`, `Concat`, `Contains`, `ContainsFunc`, `Delete`, `Equal`, `Index`, `IndexFunc`, `Insert`, `Max`, `Min`, `Reverse`, `Sort`, `SortFunc`, `SortStableFunc`
 - `strings`: `Contains`, `HasPrefix`, `HasSuffix`, `Index`, `Join`, `Repeat`, `Split`
-- `cmp`: `Compare`, `Less`; `gas`: `Left`, `Log`; `nn`: `Dense`; `strconv`: `Itoa`
+- `cmp`: `Compare`, `Less`; `gas`: `Left() int`, `Log(message string)`; `nn`: `Dense(out, w, b, in []float32)`; `strconv`: `Itoa`. `gas.Left` returns the gas that is left. `gas.Log` sends text to the game, which decides where it appears, if at all. `nn.Dense` sets each `out[o]` to `b[o]` plus the sum of `w[o*len(in)+i]*in[i]`.
 
 ## Different from normal Go
 
 - Maps iterate in the order in which keys were added.
-- Package variables last between runs, and the game limits their size. If a run fails, their changes are undone.
+- Package variables last between runs, and the game limits their size. If a run fails, their changes are undone, unless the game says otherwise.
 - Slices that the game returns are copies.
 - `panic` takes a string. It ends the run, and so does going over the limit of gas, memory or call depth.
 - Converting a float that does not fit an integer gives the nearest one that does, and 0 for NaN.

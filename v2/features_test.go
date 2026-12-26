@@ -140,8 +140,11 @@ func languagePage(t *testing.T) string {
 			if !token.IsExported(name) {
 				continue
 			}
-			switch env.pkgs[path].Scope().Lookup(name).(type) {
+			switch obj := env.pkgs[path].Scope().Lookup(name).(type) {
 			case *types.Func:
+				if path == "gas" || path == "nn" { // not in Go, so nobody knows them
+					name += strings.ReplaceAll(strings.TrimPrefix(types.TypeString(obj.Type(), nil), "func"), " []float32, ", ", ")
+				}
 				names = append(names, "`"+name+"`")
 			case *types.Const:
 				constants = true
@@ -157,12 +160,14 @@ func languagePage(t *testing.T) string {
 		}
 		fmt.Fprintf(&s, "- `%s`: %s\n", path, list)
 	}
-	fmt.Fprintf(&s, "- %s\n", strings.Join(short, "; "))
+	fmt.Fprintf(&s, "- %s. ", strings.Join(short, "; "))
+	s.WriteString("`gas.Left` returns the gas that is left. `gas.Log` sends text to the game, which decides where it appears, if at all. " +
+		"`nn.Dense` sets each `out[o]` to `b[o]` plus the sum of `w[o*len(in)+i]*in[i]`.\n")
 	s.WriteString(`
 ## Different from normal Go
 
 - Maps iterate in the order in which keys were added.
-- Package variables last between runs, and the game limits their size. If a run fails, their changes are undone.
+- Package variables last between runs, and the game limits their size. If a run fails, their changes are undone, unless the game says otherwise.
 - Slices that the game returns are copies.
 - ` + "`panic`" + ` takes a string. It ends the run, and so does going over the limit of gas, memory or call depth.
 - Converting a float that does not fit an integer gives the nearest one that does, and 0 for NaN.
