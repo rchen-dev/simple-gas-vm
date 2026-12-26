@@ -2,7 +2,7 @@
 
 Scripts for games, written in Go. Each run has a gas and memory limit that gives the same result on every machine, so all players get the same thinking time.
 
-Version 2 is under development. [plan.md](../plan.md) says what works, and [LANGUAGE.md](LANGUAGE.md) is the page for script authors.
+Version 2 is in beta: it is complete and tested, but details may still change while the first game moves to it. Get it with `go get github.com/rchen-dev/simple-gas-vm/v2@v2.0.0-beta.1`. [plan.md](../plan.md) says what works, and [LANGUAGE.md](LANGUAGE.md) is the page for script authors.
 
 ## Add it to a game
 

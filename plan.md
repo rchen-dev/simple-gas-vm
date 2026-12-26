@@ -1,6 +1,6 @@
 # Gas VM v2: scripts are Go
 
-**Status:** phases 1 to 4 are done and passed their checks. See the results of [phase 1](#phase-1-results), [phase 2](#phase-2-results), [phase 3](#phase-3-results) and [phase 4](#phase-4-results). Phase 5 is next. Work on v2 happens on `main`, in `v2/`. The `1.x` branch keeps v1 for fixes and any 1.5 release.
+**Status:** phases 1 to 4 are done and passed their checks. See the results of [phase 1](#phase-1-results), [phase 2](#phase-2-results), [phase 3](#phase-3-results) and [phase 4](#phase-4-results). Phase 5, porting rts-agent, is under way with v2.0.0-beta.1. Work on v2 happens on `main`, in `v2/`. The `1.x` branch keeps v1 for fixes and any 1.5 release.
 
 Numbers marked † come from throwaway experiments on 2026-12-25 (Go 1.24.0, `x/tools` v0.31.0, a busy Ryzen 7 7700X). Use them for scale, not as benchmarks.
 
